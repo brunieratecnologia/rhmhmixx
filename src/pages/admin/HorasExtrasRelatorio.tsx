@@ -7,6 +7,11 @@ import {
   FuncionarioHorasExtras,
   ItemLancamentoHoraExtra,
 } from '@/services/horasExtrasRelatorioService'
+import {
+  baixarPdf,
+  gerarPdfExtratoIndividual,
+  gerarPdfRelatorioHorasExtras,
+} from '@/services/pdfHorasExtras'
 import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/hooks/use-toast'
 import { formatBRDate, formatBRCurrency } from '@/lib/formatters'
@@ -26,6 +31,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  FileText,
   RotateCcw,
   Search,
   Building2,
@@ -194,6 +200,47 @@ export function HorasExtrasRelatorio() {
       })
   }, [relatorio, activeTab, searchTerm, selectedDepto, filtroApenasComHE, ordenacao, ordemDesc])
 
+  // Exportar Consolidado PDF
+  const handleExportPDF = () => {
+    if (!relatorio || funcionariosFiltrados.length === 0) return
+    try {
+      const doc = gerarPdfRelatorioHorasExtras(relatorio, funcionariosFiltrados)
+      baixarPdf(doc, `relatorio_horas_extras_mhmixx_${ano}_${String(mes).padStart(2, '0')}.pdf`)
+      toast({
+        title: 'PDF gerado com sucesso',
+        description: 'O relatório consolidado de horas extras foi baixado em PDF (A4 paisagem).',
+        className: 'bg-emerald-950 text-emerald-100 border-emerald-800',
+      })
+    } catch (error) {
+      console.error('Erro ao gerar PDF do relatório de horas extras:', error)
+      toast({
+        title: 'Erro ao gerar PDF',
+        description: 'Não foi possível gerar o PDF do relatório. Tente novamente.',
+        variant: 'destructive',
+      })
+    }
+  }
+
+  // Exportar Extrato Individual PDF
+  const handleExportIndividualPDF = (func: FuncionarioHorasExtras) => {
+    try {
+      const doc = gerarPdfExtratoIndividual(func, ano, mes, isAdmin)
+      baixarPdf(doc, `extrato_he_${func.matricula}_${ano}_${String(mes).padStart(2, '0')}.pdf`)
+      toast({
+        title: 'Extrato em PDF gerado',
+        description: `O extrato individual de ${func.nome} foi baixado em PDF.`,
+        className: 'bg-emerald-950 text-emerald-100 border-emerald-800',
+      })
+    } catch (error) {
+      console.error('Erro ao gerar PDF do extrato individual:', error)
+      toast({
+        title: 'Erro ao gerar PDF',
+        description: 'Não foi possível gerar o PDF do extrato. Tente novamente.',
+        variant: 'destructive',
+      })
+    }
+  }
+
   // Exportar Consolidado CSV
   const handleExportCSV = () => {
     if (!relatorio || funcionariosFiltrados.length === 0) return
@@ -321,12 +368,25 @@ export function HorasExtrasRelatorio() {
 
           <Button
             size="sm"
-            onClick={handleExportCSV}
+            onClick={handleExportPDF}
             disabled={loading || !relatorio || funcionariosFiltrados.length === 0}
             className="h-10 text-xs font-bold bg-gradient-to-r from-[#D4AF37] via-[#E5C07B] to-[#AA820A] text-slate-950 border-0 hover:brightness-110 shadow-md"
+            title="Baixar relatório consolidado em PDF (A4 paisagem)"
+          >
+            <FileText className="w-3.5 h-3.5 mr-1.5" />
+            Exportar PDF
+          </Button>
+
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={handleExportCSV}
+            disabled={loading || !relatorio || funcionariosFiltrados.length === 0}
+            className="h-10 text-xs border-[#D4AF37]/30 bg-[#0F1624] text-amber-200 hover:bg-[#151D2C] hover:text-[#D4AF37]"
+            title="Baixar relatório em CSV compatível com Excel pt-BR"
           >
             <Download className="w-3.5 h-3.5 mr-1.5" />
-            Exportar CSV
+            CSV
           </Button>
         </div>
       </div>
@@ -731,17 +791,28 @@ export function HorasExtrasRelatorio() {
                 </DialogDescription>
               </div>
 
-              {/* Ação de Exportar CSV do Extrato */}
+              {/* Ações de Exportar Extrato */}
               {funcionarioSelecionado && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => handleExportIndividualCSV(funcionarioSelecionado)}
-                  className="h-8 text-xs border-[#D4AF37]/30 bg-[#0F1624] text-[#E5C07B] hover:bg-[#151D2C]"
-                >
-                  <Download className="w-3.5 h-3.5 mr-1.5" />
-                  CSV Individual
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    onClick={() => handleExportIndividualPDF(funcionarioSelecionado)}
+                    className="h-8 text-xs font-bold bg-gradient-to-r from-[#D4AF37] via-[#E5C07B] to-[#AA820A] text-slate-950 border-0 hover:brightness-110 shadow-md"
+                    title="Baixar extrato individual em PDF (A4 paisagem)"
+                  >
+                    <FileText className="w-3.5 h-3.5 mr-1.5" />
+                    PDF Individual
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => handleExportIndividualCSV(funcionarioSelecionado)}
+                    className="h-8 text-xs border-[#D4AF37]/30 bg-[#0F1624] text-[#E5C07B] hover:bg-[#151D2C]"
+                  >
+                    <Download className="w-3.5 h-3.5 mr-1.5" />
+                    CSV
+                  </Button>
+                </>
               )}
             </div>
 

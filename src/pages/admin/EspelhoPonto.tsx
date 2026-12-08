@@ -141,6 +141,14 @@ export default function EspelhoPonto() {
   const [salvandoAtestado, setSalvandoAtestado] = useState(false)
   const [feriadosDoAno, setFeriadosDoAno] = useState<Feriado[]>([])
 
+  // Após o diálogo de impressão fechar, sair do modo lote para que um novo
+  // Ctrl+P não reimprima as folhas de uma competência antiga já trocada na tela
+  useEffect(() => {
+    const resetarModoImpressao = () => setModoImpressaoLote(false)
+    window.addEventListener('afterprint', resetarModoImpressao)
+    return () => window.removeEventListener('afterprint', resetarModoImpressao)
+  }, [])
+
   // Execução de validação dos testes de regressão do cálculo de ponto e intervalo automático
   useEffect(() => {
     try {

@@ -1,7 +1,6 @@
 import {
   construirEspelhoMensal,
   DiaEspelhoCalculado,
-  timeStringToMinutes,
   minutesToTimeString,
   minutesToSignedString,
   minutesToHoursText,
@@ -58,12 +57,15 @@ export interface FuncionarioBancoHorasResumo {
   debitosPeriodoFormatado: string
   saldoPeriodoMinutos: number
   saldoPeriodoFormatado: string
-  // Saldo geral histórico / total
+  // Saldo acumulado APENAS das competências anteriores à competência consultada
+  saldoAnteriorAcumuladoMinutos?: number
+  saldoAnteriorAcumuladoFormatado?: string
+  // Saldo geral histórico acumulado ATÉ a data de corte (fim da competência consultada)
   saldoTotalMinutos: number
   saldoTotalFormatado: string
   // Quantidade de ocorrências de atraso no período
   totalAtrasosPeriodo: number
-  // Extrato completo ordenado por data
+  // Extrato completo ordenado por data (todas as competências até a data de corte)
   extrato: ExtratoItemBancoHoras[]
 }
 
@@ -82,8 +84,71 @@ export interface RelatorioBancoHorasGeral {
 }
 
 /**
+ * FONTE LÓGICA ÚNICA — recálculo do saldo acumulado cronológico de um extrato.
+ * Ordena os itens por data (e id como desempate), acumula o saldo linha a linha
+ * com sinal (+HH:MM / −HH:MM) e devolve o extrato invertido para exibição
+ * (mais recente primeiro). Reutilizado por construirExtratoFuncionario e pela
+ * composição do histórico multi-competência.
+ */
+export function recalcularSaldoAcumulado(itens: ExtratoItemBancoHoras[]): ExtratoItemBancoHoras[] {
+  const ordenados = [...itens].sort((a, b) => {
+    if (a.data !== b.data) return a.data.localeCompare(b.data)
+    return a.id.localeCompare(b.id)
+  })
+
+  let acumulado = 0
+  for (const item of ordenados) {
+    if (item.tipo === 'credito') {
+      acumulado += item.minutos
+    } else if (item.tipo === 'debito') {
+      acumulado -= item.minutos
+    }
+    item.saldoAcumuladoMinutos = acumulado
+    item.saldoAcumuladoFormatado = minutesToSignedString(acumulado)
+  }
+
+  return ordenados.reverse()
+}
+
+/**
+ * DATA DE CORTE — mantém apenas lançamentos cuja data_referencia é anterior ou
+ * igual ao fim da competência consultada. Uma consulta histórica a uma
+ * competência NUNCA utiliza pagamentos ou lançamentos futuros.
+ */
+export function filtrarLancamentosAteDataCorte(
+  lancamentos: BancoHorasLancamento[],
+  dataCorteISO: string, // YYYY-MM-DD (fim da competência consultada)
+): BancoHorasLancamento[] {
+  return lancamentos.filter((l) => {
+    const data = (l.data_referencia || '').slice(0, 10)
+    return !!data && data <= dataCorteISO
+  })
+}
+
+/**
+ * FONTE LÓGICA ÚNICA — remove da coleção `banco_horas` os lançamentos
+ * automáticos de apuração, pois os mesmos créditos/débitos já são
+ * recalculados pelo motor do espelho de ponto. Sem isso, cada crédito
+ * apareceria DUPLICADO no extrato (uma vez recalculado, uma vez persistido).
+ */
+export function removerLancamentosAutomaticos(
+  lancamentos: BancoHorasLancamento[],
+): BancoHorasLancamento[] {
+  return lancamentos.filter((l) => !(l.motivo || '').trim().startsWith('Apuração automática'))
+}
+
+/**
  * Carrega e calcula o relatório de banco de horas consolidado para a competência indicada.
- * Utiliza estritamente os dados reais do banco PocketBase e o motor do espelho de ponto.
+ *
+ * CORREÇÃO DO SALDO HISTÓRICO (item 3):
+ * - O extrato é composto por TODAS as competências anteriores pertinentes até a
+ *   data de corte (fim do mês consultado), apuradas mês a mês pelo motor do
+ *   espelho de ponto (fonte lógica única), somadas aos lançamentos manuais
+ *   persistidos em `banco_horas`.
+ * - A consulta histórica NÃO utiliza pagamentos/lançamentos futuros: tudo é
+ *   filtrado por `<= fim da competência consultada`.
+ * - Ex.: Outubro +10h, Novembro +5h, pagamento confirmado em dezembro −4h →
+ *   saldo em novembro: +15h; saldo após o pagamento de dezembro: +11h.
  */
 export async function carregarDadosRelatorioBancoHoras(
   ano: number,
@@ -93,6 +158,7 @@ export async function carregarDadosRelatorioBancoHoras(
   const startStr = `${ano}-${padMes}-01`
   const ultimoDia = new Date(Date.UTC(ano, mes, 0)).getUTCDate()
   const endStr = `${ano}-${padMes}-${String(ultimoDia).padStart(2, '0')}`
+  const competenciaAlvo = `${ano}-${padMes}`
 
   // 1. Carrega todos os funcionários com relacionamentos
   const todosFuncionarios = await pb.collection('funcionarios').getFullList<Funcionario>({
@@ -100,34 +166,31 @@ export async function carregarDadosRelatorioBancoHoras(
     expand: 'cargo,departamento,jornada_atual',
   })
 
-  // 2. Carrega todos os registros de horário com margem de fuso horário
-  const prevDate = new Date(ano, mes - 1, 0).toISOString().split('T')[0]
-  const nextDate = new Date(ano, mes, 2).toISOString().split('T')[0]
-
+  // 2. Registros de horário: TODO o histórico ATÉ a data de corte (nunca dados futuros)
   const todosRegistros = await pb.collection('registros_horario').getFullList<RegistroHorario>({
-    filter: `(data_utc >= "${startStr}" && data_utc <= "${endStr}") || (timestamp_utc >= "${prevDate} 00:00:00" && timestamp_utc <= "${nextDate} 23:59:59")`,
-    sort: 'timestamp_utc,hora_utc',
+    filter: `data_utc <= "${endStr}"`,
+    sort: 'data_utc,hora_utc',
   })
 
-  // 3. Tratamentos do mês
+  // 3. Tratamentos de ponto: TODO o histórico até a data de corte
   const todosTratamentos = await pb.collection('tratamentos_ponto').getFullList<TratamentoPonto>({
-    filter: `data_registro >= "${startStr}" && data_registro <= "${endStr}"`,
+    filter: `data_registro <= "${endStr}"`,
     sort: 'data_registro,hora_registro',
     expand: 'usuario_responsavel',
   })
 
-  // 4. Ausências do mês
+  // 4. Ausências iniciadas até a data de corte
   const todasAusencias = await pb.collection('ausencias').getFullList<Ausencia>({
-    filter: `data_inicio <= "${endStr}" && (data_fim >= "${startStr}" || data_fim = "" || data_fim = null)`,
+    filter: `data_inicio <= "${endStr}"`,
     expand: 'documentos',
   })
 
-  // 5. Férias do mês
+  // 5. Férias iniciadas até a data de corte
   const todasFerias = await pb.collection('ferias').getFullList<Ferias>({
-    filter: `status != "cancelada" && data_inicio <= "${endStr}" && data_fim >= "${startStr}"`,
+    filter: `status != "cancelada" && data_inicio <= "${endStr}"`,
   })
 
-  // 6. Histórico de jornadas
+  // 6. Histórico de jornadas (integral — o motor resolve a jornada vigente por data)
   const todosHistoricosJornadas = await pb
     .collection('historico_jornadas')
     .getFullList<HistoricoJornada>({
@@ -135,20 +198,35 @@ export async function carregarDadosRelatorioBancoHoras(
       expand: 'jornada',
     })
 
-  // 7. Lançamentos manuais/registrados na coleção banco_horas
-  const todosLancamentosManuais = await pb
-    .collection('banco_horas')
-    .getFullList<BancoHorasLancamento>({
-      sort: '-data_referencia,-created',
-      expand: 'usuario_responsavel',
-    })
+  // 7. Lançamentos persistidos em banco_horas ATÉ a data de corte (sem pagamentos
+  //    futuros) e sem os automáticos de apuração, já recalculados pelo espelho
+  //    (fonte lógica única — evita duplicidade).
+  const lancamentosBrutos = await pb.collection('banco_horas').getFullList<BancoHorasLancamento>({
+    filter: `data_referencia <= "${endStr} 23:59:59"`,
+    sort: '-data_referencia,-created',
+    expand: 'usuario_responsavel',
+  })
+  const todosLancamentosManuais = removerLancamentosAutomaticos(
+    filtrarLancamentosAteDataCorte(lancamentosBrutos, endStr),
+  )
 
-  // 8. Feriados aplicáveis (recorrentes + ano específico)
-  let feriadosAplicaveis: Feriado[] = []
-  try {
-    feriadosAplicaveis = await feriadosService.listByAno(ano, true)
-  } catch (err) {
-    console.warn('Erro ao carregar feriados para o relatório de banco de horas:', err)
+  // 8. Feriados de cada ano envolvido no histórico (recorrentes + ano específico)
+  const anosEnvolvidos = new Set<number>([ano])
+  for (const reg of todosRegistros) anosEnvolvidos.add(parseInt(reg.data_utc.slice(0, 4), 10))
+  for (const trt of todosTratamentos)
+    if (trt.data_registro) anosEnvolvidos.add(parseInt(trt.data_registro.slice(0, 4), 10))
+  for (const lan of todosLancamentosManuais)
+    if (lan.data_referencia) anosEnvolvidos.add(parseInt(lan.data_referencia.slice(0, 4), 10))
+
+  const feriadosPorAno = new Map<number, Feriado[]>()
+  for (const anoRef of anosEnvolvidos) {
+    if (isNaN(anoRef)) continue
+    try {
+      feriadosPorAno.set(anoRef, await feriadosService.listByAno(anoRef, true))
+    } catch (err) {
+      console.warn(`Erro ao carregar feriados de ${anoRef} para o banco de horas:`, err)
+      feriadosPorAno.set(anoRef, [])
+    }
   }
 
   // Agrupar coleções por ID de funcionário para performance O(N)
@@ -205,38 +283,105 @@ export async function carregarDadosRelatorioBancoHoras(
   let funcionariosNegativos = 0
 
   for (const func of todosFuncionarios) {
-    const regsMes = registrosPorFunc.get(func.id) || []
-    const tratMes = tratamentosPorFunc.get(func.id) || []
-    const ausMes = ausenciasPorFunc.get(func.id) || []
-    const ferMes = feriasPorFunc.get(func.id) || []
+    const regsTodos = registrosPorFunc.get(func.id) || []
+    const tratTodos = tratamentosPorFunc.get(func.id) || []
+    const ausTodas = ausenciasPorFunc.get(func.id) || []
+    const ferTodas = feriasPorFunc.get(func.id) || []
     const histJornadas = histJornadasPorFunc.get(func.id) || []
     const lancamentosManuais = lancamentosManuaisPorFunc.get(func.id) || []
 
-    const espelho = construirEspelhoMensal({
-      ano,
-      mes,
-      jornadaAtual: func.expand?.jornada_atual || null,
-      historicoJornadas: histJornadas,
-      registrosMes: regsMes,
-      tratamentosMes: tratMes,
-      ausenciasMes: ausMes,
-      feriasMes: ferMes,
-      feriados: feriadosAplicaveis,
-    })
+    // Primeira competência com qualquer dado pertinente deste colaborador
+    const competenciasCandidatas: string[] = [competenciaAlvo]
+    for (const r of regsTodos) competenciasCandidatas.push(r.data_utc.slice(0, 7))
+    for (const t of tratTodos)
+      if (t.data_registro) competenciasCandidatas.push(t.data_registro.slice(0, 7))
+    for (const a of ausTodas) competenciasCandidatas.push(a.data_inicio.slice(0, 7))
+    for (const f of ferTodas) competenciasCandidatas.push(f.data_inicio.slice(0, 7))
+    for (const l of lancamentosManuais)
+      if (l.data_referencia) competenciasCandidatas.push(l.data_referencia.slice(0, 7))
+    const competenciaInicio = competenciasCandidatas.filter(Boolean).sort()[0] || competenciaAlvo
 
-    const extratoItens = construirExtratoFuncionario({
-      ano,
-      mes,
-      diasEspelho: espelho.dias,
-      lancamentosManuais,
-    })
+    // Apuração mês a mês, da primeira competência com dados até a competência consultada
+    const itensHistoricos: ExtratoItemBancoHoras[] = []
+    let [anoCursor, mesCursor] = [
+      parseInt(competenciaInicio.slice(0, 4), 10),
+      parseInt(competenciaInicio.slice(5, 7), 10),
+    ]
 
-    // Calcular créditos e débitos do período a partir dos itens do extrato do período
+    // Limite de segurança: no máximo 60 competências (5 anos) de histórico por colaborador
+    let mesesApurados = 0
+
+    while (
+      `${anoCursor}-${String(mesCursor).padStart(2, '0')}` <= competenciaAlvo &&
+      mesesApurados < 60
+    ) {
+      const competencia = `${anoCursor}-${String(mesCursor).padStart(2, '0')}`
+      const inicioCompetencia = `${competencia}-01`
+      const ultimoDiaCompetencia = new Date(Date.UTC(anoCursor, mesCursor, 0)).getUTCDate()
+      const fimCompetencia = `${competencia}-${String(ultimoDiaCompetencia).padStart(2, '0')}`
+
+      const regsMes = regsTodos.filter((r) => r.data_utc.slice(0, 7) === competencia)
+      const tratMes = tratTodos.filter((t) => (t.data_registro || '').slice(0, 7) === competencia)
+      const ausMes = ausTodas.filter(
+        (a) =>
+          a.data_inicio.slice(0, 10) <= fimCompetencia &&
+          (!a.data_fim || a.data_fim.slice(0, 10) >= inicioCompetencia),
+      )
+      const ferMes = ferTodas.filter(
+        (f) =>
+          f.data_inicio.slice(0, 10) <= fimCompetencia &&
+          (f.data_fim || '').slice(0, 10) >= inicioCompetencia,
+      )
+      const lancMes = lancamentosManuais.filter(
+        (l) => (l.data_referencia || '').slice(0, 7) === competencia,
+      )
+
+      const espelho = construirEspelhoMensal({
+        ano: anoCursor,
+        mes: mesCursor,
+        jornadaAtual: func.expand?.jornada_atual || null,
+        historicoJornadas: histJornadas,
+        registrosMes: regsMes,
+        tratamentosMes: tratMes,
+        ausenciasMes: ausMes,
+        feriasMes: ferMes,
+        feriados: feriadosPorAno.get(anoCursor) || [],
+      })
+
+      const extratoMes = construirExtratoFuncionario({
+        ano: anoCursor,
+        mes: mesCursor,
+        diasEspelho: espelho.dias,
+        lancamentosManuais: lancMes,
+      })
+
+      itensHistoricos.push(...extratoMes)
+
+      // Avança para a competência seguinte
+      mesCursor++
+      if (mesCursor > 12) {
+        mesCursor = 1
+        anoCursor++
+      }
+      mesesApurados++
+    }
+
+    // Extrato acumulado completo (todas as competências até a data de corte),
+    // com saldo corrente linha a linha — fonte lógica única de acumulação
+    const extratoCompleto = recalcularSaldoAcumulado(itensHistoricos)
+
+    // Calcular créditos e débitos do período a partir dos itens da competência consultada
     let creditosPeriodo = 0
     let debitosPeriodo = 0
     let atrasosCount = 0
+    let saldoAnteriorAcumulado = 0
 
-    for (const item of extratoItens) {
+    for (const item of extratoCompleto) {
+      if (item.data < startStr) {
+        // Saldo acumulado somente das competências ANTERIORES à consultada
+        saldoAnteriorAcumulado = item.saldoAcumuladoMinutos ?? saldoAnteriorAcumulado
+        continue
+      }
       if (item.data >= startStr && item.data <= endStr) {
         if (item.tipo === 'credito') {
           creditosPeriodo += item.minutos
@@ -249,15 +394,10 @@ export async function carregarDadosRelatorioBancoHoras(
       }
     }
 
-    // Saldo acumulado histórico total (considerando todos os lançamentos)
-    let saldoHistoricoTotal = 0
-    for (const item of extratoItens) {
-      if (item.tipo === 'credito') {
-        saldoHistoricoTotal += item.minutos
-      } else if (item.tipo === 'debito') {
-        saldoHistoricoTotal -= item.minutos
-      }
-    }
+    // Saldo acumulado histórico total: última linha do extrato acumulado
+    // (por construção, todos os itens são anteriores ou iguais à data de corte)
+    const saldoHistoricoTotal =
+      extratoCompleto.length > 0 ? extratoCompleto[0].saldoAcumuladoMinutos || 0 : 0
 
     const saldoPeriodo = creditosPeriodo - debitosPeriodo
 
@@ -283,10 +423,12 @@ export async function carregarDadosRelatorioBancoHoras(
       debitosPeriodoFormatado: `-${minutesToTimeString(debitosPeriodo)}`,
       saldoPeriodoMinutos: saldoPeriodo,
       saldoPeriodoFormatado: minutesToSignedString(saldoPeriodo),
+      saldoAnteriorAcumuladoMinutos: saldoAnteriorAcumulado,
+      saldoAnteriorAcumuladoFormatado: minutesToSignedString(saldoAnteriorAcumulado),
       saldoTotalMinutos: saldoHistoricoTotal,
       saldoTotalFormatado: minutesToSignedString(saldoHistoricoTotal),
       totalAtrasosPeriodo: atrasosCount,
-      extrato: extratoItens,
+      extrato: extratoCompleto,
     })
   }
 
@@ -317,7 +459,8 @@ export async function carregarDadosRelatorioBancoHoras(
  * 4. Faltas de marcação integral em dia útil de trabalho previsto
  * 5. Lançamentos manuais auditados registrados pelo RH/admin na tabela `banco_horas`
  *
- * Calcula o saldo corrente acumulado cronológico.
+ * Calcula o saldo corrente acumulado cronológico (fonte lógica única:
+ * recalcularSaldoAcumulado) e devolve o extrato do mais recente para o mais antigo.
  */
 export function construirExtratoFuncionario(params: {
   ano: number
@@ -432,26 +575,44 @@ export function construirExtratoFuncionario(params: {
     }
   }
 
-  // 2. Lançamentos manuais registrados no PocketBase
+  // 2. Lançamentos persistidos no PocketBase — tratamento EXPLÍCITO por tipo:
+  //    `credito` soma, `debito` subtrai (pagamento/baixa), `ajuste_manual` assume o
+  //    sinal do próprio valor (minutos negativos = baixa, positivos = crédito).
   for (const manual of lancamentosManuais) {
     const dataRefStr = manual.data_referencia ? manual.data_referencia.slice(0, 10) : ''
-    const tipo = manual.tipo === 'debito' ? 'debito' : 'credito'
+    const minutosAbs = Math.abs(manual.minutos)
+    let tipo: 'credito' | 'debito'
+    if (manual.tipo === 'debito') {
+      tipo = 'debito'
+    } else if (manual.tipo === 'credito') {
+      tipo = 'credito'
+    } else {
+      // ajuste_manual
+      tipo = manual.minutos < 0 ? 'debito' : 'credito'
+    }
     const resp =
       manual.expand?.usuario_responsavel?.nome ||
       manual.expand?.usuario_responsavel?.name ||
       'RH / Admin'
 
+    const origemLabel =
+      manual.tipo === 'ajuste_manual'
+        ? 'Ajuste manual RH'
+        : manual.tipo === 'debito'
+          ? 'Pagamento / Baixa de horas'
+          : 'Crédito manual RH'
+
     itens.push({
       id: manual.id,
       data: dataRefStr,
       tipo,
-      minutos: manual.minutos,
+      minutos: minutosAbs,
       horasFormatadas:
         tipo === 'debito'
-          ? `-${minutesToTimeString(manual.minutos)}`
-          : `+${minutesToTimeString(manual.minutos)}`,
+          ? `-${minutesToTimeString(minutosAbs)}`
+          : `+${minutesToTimeString(minutosAbs)}`,
       origem: 'ajuste_admin',
-      origemLabel: manual.tipo === 'ajuste_manual' ? 'Ajuste manual RH' : 'Lançamento manual',
+      origemLabel,
       descricao: manual.motivo || 'Lançamento manual efetuado pelo administrador',
       responsavelNome: resp,
     })
@@ -464,25 +625,8 @@ export function construirExtratoFuncionario(params: {
     }
   }
 
-  // Ordena cronologicamente crescente para calcular saldo acumulado corrente
-  itens.sort((a, b) => {
-    if (a.data !== b.data) return a.data.localeCompare(b.data)
-    return a.id.localeCompare(b.id)
-  })
-
-  let acumulado = 0
-  for (const item of itens) {
-    if (item.tipo === 'credito') {
-      acumulado += item.minutos
-    } else {
-      acumulado -= item.minutos
-    }
-    item.saldoAcumuladoMinutos = acumulado
-    item.saldoAcumuladoFormatado = minutesToSignedString(acumulado)
-  }
-
-  // Inverte para exibição no extrato do mais recente para o mais antigo
-  return itens.reverse()
+  // Saldo acumulado cronológico — fonte lógica única (retorna do mais recente ao mais antigo)
+  return recalcularSaldoAcumulado(itens)
 }
 
 /**
@@ -536,7 +680,8 @@ export function gerarCsvBancoHoras(
       'Créditos do Período',
       'Débitos do Período',
       'Saldo do Período',
-      'Saldo Total Atual',
+      `Saldo Acumulado até ${MESES[relatorio.mes - 1]}/${relatorio.ano}`,
+      `Saldo Anterior (antes de ${MESES[relatorio.mes - 1]}/${relatorio.ano})`,
       'Atrasos (>10m)',
     ],
   ]
@@ -559,6 +704,7 @@ export function gerarCsvBancoHoras(
       f.debitosPeriodoFormatado,
       f.saldoPeriodoFormatado,
       f.saldoTotalFormatado,
+      f.saldoAnteriorAcumuladoFormatado || '+00:00',
       String(f.totalAtrasosPeriodo),
     ])
   }

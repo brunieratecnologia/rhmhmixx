@@ -614,7 +614,9 @@ export default function BancoHorasRelatorio() {
                   className="py-3 px-4 text-right cursor-pointer hover:text-[#D4AF37] transition-colors"
                 >
                   <div className="flex items-center justify-end gap-1.5">
-                    <span className="font-bold text-[#D4AF37]">Saldo Total Atual</span>
+                    <span className="font-bold text-[#D4AF37]">
+                      Saldo Acumulado até {MESES[mes - 1]}/{ano}
+                    </span>
                     {sortField === 'saldoTotal' ? (
                       sortOrder === 'asc' ? (
                         <ChevronUp className="w-3.5 h-3.5 text-[#D4AF37]" />
@@ -805,7 +807,7 @@ export default function BancoHorasRelatorio() {
               <div className="flex items-center gap-3 bg-[#0F1624] border border-[#D4AF37]/30 px-3.5 py-2 rounded-xl">
                 <div>
                   <span className="text-[10px] uppercase font-bold text-slate-400 block">
-                    Saldo Acumulado
+                    Saldo Acumulado até {MESES[mes - 1]}/{ano}
                   </span>
                   <span
                     className={`text-lg font-mono font-black ${

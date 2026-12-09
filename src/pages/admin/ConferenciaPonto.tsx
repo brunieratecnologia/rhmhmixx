@@ -53,6 +53,7 @@ import {
 } from '@/services/conferenciaPontoService'
 import { fechamentoFolhaService } from '@/services/rh'
 
+/** Nomes dos meses (pt-BR) para a seleção de competência. */
 const MESES = [
   'Janeiro',
   'Fevereiro',
@@ -101,7 +102,9 @@ function TipoBadge({ tipo }: { tipo: InconsistenciaItem['tipo'] }) {
 }
 
 interface ItemEditavel {
-  horario: string // horário corrigido (editável, HH:MM)
+  // Horários corrigidos (editáveis, HH:MM), um por operação de gravação
+  // (ex.: batidas faltantes = entrada e saída), alinhado a operacoesSugeridas
+  horarios: string[]
   justificativa: string
   incluir: boolean // checkbox do lote
 }
@@ -253,9 +256,8 @@ export function ConferenciaPonto() {
       setTotalFuncionarios(res.funcionarios.length)
       const ed: Record<string, ItemEditavel> = {}
       for (const it of res.itens) {
-        const primOp = it.operacoesSugeridas.find((o) => o.op !== 'manter')
         ed[it.id] = {
-          horario: primOp?.hora || '',
+          horarios: it.operacoesSugeridas.filter((o) => o.op !== 'manter').map((o) => o.hora),
           justificativa: '',
           incluir: false,
         }
@@ -324,10 +326,7 @@ export function ConferenciaPonto() {
    * Registra SOMENTE as operações que o gestor expressamente conferiu —
    * operações 'manter' não geram gravação.
    */
-  const montarRegistros = (
-    it: InconsistenciaItem,
-    ed: ItemEditavel,
-  ): RegistroPrevio[] => {
+  const montarRegistros = (it: InconsistenciaItem, ed: ItemEditavel): RegistroPrevio[] => {
     const ops = it.operacoesSugeridas.filter((o) => o.op !== 'manter')
     if (ops.length === 0) {
       // Sem sugestão de inclusão/anulação: a conferência do dia é registrada como justificativa
@@ -337,19 +336,19 @@ export function ConferenciaPonto() {
           funcionarioId: it.funcionarioId,
           data: it.data,
           op: 'incluir',
-          hora: ed.horario,
+          hora: '',
           tipo: 'outro' as TipoMarcacao,
           justificativa: ed.justificativa.trim(),
         },
       ]
     }
-    return ops.map((o) => ({
+    return ops.map((o, i) => ({
       funcionario: it.funcionarioNome,
       funcionarioId: it.funcionarioId,
       data: it.data,
       op: o.op,
       registroId: o.registroId,
-      hora: o.op === 'incluir' ? ed.horario || o.hora : o.hora,
+      hora: o.op === 'incluir' ? ed.horarios[i] || o.hora : o.hora,
       tipo: o.tipo_marcacao,
       justificativa: ed.justificativa.trim(),
     }))
@@ -359,10 +358,7 @@ export function ConferenciaPonto() {
    * Grava cada operação via fechamentoFolhaService.ajustarPonto — a ÚNICA via de
    * escrita (tratamentos_ponto; originais imutáveis; log de auditoria no servidor).
    */
-  const gravarOperacoes = async (
-    registros: RegistroPrevio[],
-    done: () => void,
-  ) => {
+  const gravarOperacoes = async (registros: RegistroPrevio[], done: () => void) => {
     setProcessando(true)
     let ok = 0
     let falhas = 0
@@ -443,6 +439,14 @@ export function ConferenciaPonto() {
       toast({
         title: 'Justificativa obrigatória',
         description: 'Descreva o motivo da conferência antes de gravar o ajuste.',
+        variant: 'destructive',
+      })
+      return
+    }
+    if (ed.horarios.some((h) => !h.trim())) {
+      toast({
+        title: 'Horário corrigido obrigatório',
+        description: 'Preencha o horário de cada batida antes de gravar o ajuste.',
         variant: 'destructive',
       })
       return
@@ -813,14 +817,29 @@ export function ConferenciaPonto() {
                     </TableCell>
                     <TableCell>
                       {temOpGravacao ? (
-                        <Input
-                          type="time"
-                          value={ed?.horario || ''}
-                          onChange={(e) => atualizarItem(it.id, { horario: e.target.value })}
-                          className="w-28 bg-[#070B11] border-[#D4AF37]/30 text-amber-50"
-                          aria-label={`Horário corrigido de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
-                          disabled={competenciaFechada}
-                        />
+                        <div className="flex flex-col gap-1">
+                          {it.operacoesSugeridas
+                            .filter((o) => o.op !== 'manter')
+                            .map((o, i) => (
+                              <div key={i} className="flex items-center gap-1.5">
+                                <span className="text-[10px] text-amber-100/50 w-14 whitespace-nowrap">
+                                  {TIPO_BATIDA_LABEL[o.tipo_marcacao]}
+                                </span>
+                                <Input
+                                  type="time"
+                                  value={ed?.horarios[i] || ''}
+                                  onChange={(e) => {
+                                    const novos = [...(ed?.horarios || [])]
+                                    novos[i] = e.target.value
+                                    atualizarItem(it.id, { horarios: novos })
+                                  }}
+                                  className="w-24 bg-[#070B11] border-[#D4AF37]/30 text-amber-50"
+                                  aria-label={`Horário corrigido (${TIPO_BATIDA_LABEL[o.tipo_marcacao]}) de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
+                                  disabled={competenciaFechada}
+                                />
+                              </div>
+                            ))}
+                        </div>
                       ) : (
                         <span className="text-xs text-amber-100/40 italic">—</span>
                       )}
@@ -861,7 +880,7 @@ export function ConferenciaPonto() {
                           processando ||
                           competenciaFechada ||
                           !ed?.justificativa.trim() ||
-                          (temOpGravacao && !(ed?.horario || '').trim())
+                          (temOpGravacao && (ed?.horarios || []).some((h) => !h.trim()))
                         }
                         className="border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10 whitespace-nowrap"
                       >

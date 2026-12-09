@@ -128,10 +128,10 @@ describe('Conferência de Ponto — detecção de inconsistências', () => {
     const ausencia: Ausencia = {
       id: 'a1',
       funcionario: funcionario.id,
-      tipo: 'falta_justificada',
+      categoria: 'falta',
+      situacao: 'justificada',
       data_inicio: '2026-11-04',
       data_fim: '2026-11-04',
-      status: 'aprovada',
       created: '',
       updated: '',
     }

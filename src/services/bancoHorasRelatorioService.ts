@@ -376,13 +376,19 @@ export async function carregarDadosRelatorioBancoHoras(
     let atrasosCount = 0
     let saldoAnteriorAcumulado = 0
 
+    // extratoCompleto vem do MAIS RECENTE para o mais antigo: o "Saldo Anterior" é
+    // o saldo acumulado do ÚLTIMO item (cronologicamente) antes do início da
+    // competência consultada — ou seja, o primeiro item encontrado na varredura.
+    let saldoAnteriorDefinido = false
     for (const item of extratoCompleto) {
       if (item.data < startStr) {
-        // Saldo acumulado somente das competências ANTERIORES à consultada
-        saldoAnteriorAcumulado = item.saldoAcumuladoMinutos ?? saldoAnteriorAcumulado
+        if (!saldoAnteriorDefinido) {
+          saldoAnteriorAcumulado = item.saldoAcumuladoMinutos ?? 0
+          saldoAnteriorDefinido = true
+        }
         continue
       }
-      if (item.data >= startStr && item.data <= endStr) {
+      if (item.data <= endStr) {
         if (item.tipo === 'credito') {
           creditosPeriodo += item.minutos
         } else if (item.tipo === 'debito') {

@@ -149,6 +149,33 @@ routerAdd(
       }
     }
 
+    // Funções auxiliares (dentro do callback — pb_hooks não permite
+    // declarações de função no escopo superior do arquivo)
+    function formatarHoras(min) {
+      const sinal = min < 0 ? '-' : ''
+      const abs = Math.abs(min || 0)
+      const h = Math.floor(abs / 60)
+      const m = abs % 60
+      return sinal + String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0')
+    }
+
+    function gravarAuditoria(usuarioId, acao, entidadeId, detalhes) {
+      try {
+        const auditCol = $app.findCollectionByNameOrId('logs_auditoria')
+        const audit = new Record(auditCol)
+        if (usuarioId) audit.set('usuario', usuarioId)
+        audit.set('acao', acao)
+        audit.set('entidade', 'banco_horas')
+        audit.set('entidade_id', entidadeId)
+        audit.set('detalhes', detalhes)
+        audit.set('nivel', 'sensivel')
+        audit.set('data', new Date().toISOString())
+        $app.save(audit)
+      } catch (err) {
+        console.log('Erro ao gravar auditoria de banco de horas:', err)
+      }
+    }
+
     // Saldo em aberto = soma do restante dos créditos da fila
     let saldoAberto = 0
     for (const c of filaCreditos) {
@@ -302,6 +329,33 @@ routerAdd(
     const dataReferencia = pagamento.getString('data_referencia')
     const idempotenciaEstorno = 'estorno-' + pagamentoId
 
+    // Funções auxiliares (dentro do callback — pb_hooks não permite
+    // declarações de função no escopo superior do arquivo)
+    function formatarHoras(min) {
+      const sinal = min < 0 ? '-' : ''
+      const abs = Math.abs(min || 0)
+      const h = Math.floor(abs / 60)
+      const m = abs % 60
+      return sinal + String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0')
+    }
+
+    function gravarAuditoria(usuarioId, acao, entidadeId, detalhes) {
+      try {
+        const auditCol = $app.findCollectionByNameOrId('logs_auditoria')
+        const audit = new Record(auditCol)
+        if (usuarioId) audit.set('usuario', usuarioId)
+        audit.set('acao', acao)
+        audit.set('entidade', 'banco_horas')
+        audit.set('entidade_id', entidadeId)
+        audit.set('detalhes', detalhes)
+        audit.set('nivel', 'sensivel')
+        audit.set('data', new Date().toISOString())
+        $app.save(audit)
+      } catch (err) {
+        console.log('Erro ao gravar auditoria de banco de horas:', err)
+      }
+    }
+
     // Idempotência do estorno também por chave única
     const estornosExistentes = $app.findRecordsByFilter(
       'banco_horas',
@@ -375,30 +429,3 @@ routerAdd(
   },
   $apis.requireAuth(),
 )
-
-// ---------------- Funções auxiliares (escopo do hook) ----------------
-
-function formatarHoras(min) {
-  const sinal = min < 0 ? '-' : ''
-  const abs = Math.abs(min || 0)
-  const h = Math.floor(abs / 60)
-  const m = abs % 60
-  return sinal + String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0')
-}
-
-function gravarAuditoria(usuarioId, acao, entidadeId, detalhes) {
-  try {
-    const auditCol = $app.findCollectionByNameOrId('logs_auditoria')
-    const audit = new Record(auditCol)
-    if (usuarioId) audit.set('usuario', usuarioId)
-    audit.set('acao', acao)
-    audit.set('entidade', 'banco_horas')
-    audit.set('entidade_id', entidadeId)
-    audit.set('detalhes', detalhes)
-    audit.set('nivel', 'sensivel')
-    audit.set('data', new Date().toISOString())
-    $app.save(audit)
-  } catch (err) {
-    console.log('Erro ao gravar auditoria de banco de horas:', err)
-  }
-}

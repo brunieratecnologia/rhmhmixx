@@ -77,6 +77,9 @@ export interface Jornada {
   updated: string
 }
 
+/** Hotfix 04 — regime de tratamento das horas excedentes (v0.0.61) */
+export type RegimeHorasExcedentes = 'banco_horas_acumulativo' | 'pagamento_mensal'
+
 export interface Funcionario {
   id: string
   user?: string
@@ -96,6 +99,8 @@ export interface Funcionario {
   jornada_atual?: string
   situacao: 'ativo' | 'afastado' | 'em_ferias' | 'desligado'
   data_desligamento?: string
+  /** Hotfix 04 — regime de tratamento das horas excedentes (migração 1741565030) */
+  regime_horas_excedentes?: RegimeHorasExcedentes
   salario_contratual?: number
   data_inicio_contrato?: string
   tipo_contrato?: 'CLT' | 'Estágio' | 'PJ' | 'Terceirizado' | 'Aprendiz'

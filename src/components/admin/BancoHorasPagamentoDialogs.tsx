@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Label } from '@/components/ui/label'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
@@ -58,7 +59,26 @@ interface RegistrarPagamentoDialogProps {
   mes: number
   ano: number
   onSuccess: () => void
+  /**
+   * Hotfix 04 — quitação mensal: pré-preenche as horas com a quantidade
+   * integral de horas positivas disponíveis até a competência.
+   */
+  horasPreencherMinutos?: number
+  /**
+   * Hotfix 04 — último dia da competência quitada (AAAA-MM-DD). Quando
+   * informado, é enviado ao backend como competencia_ate: créditos
+   * posteriores à competência NUNCA são baixados por este pagamento.
+   */
+  competenciaAte?: string
+  /** Hotfix 04 — motivo pré-preenchido (quitação mensal). */
+  motivoInicial?: string
+  /** Hotfix 04 — título alternativo (ex.: "Quitar saldo da competência"). */
+  titulo?: string
 }
+
+/** Hotfix 04 — motivo padrão da quitação mensal (editável no diálogo). */
+export const QUITACAO_MENSAL_MOTIVO_PADRAO =
+  'Quitação mensal do banco de horas — horas excedentes do período pagas integralmente em folha'
 
 /**
  * Item 8 — Diálogo "Registrar pagamento": confirmação de pagamento EFETIVO
@@ -73,6 +93,10 @@ export function RegistrarPagamentoDialog({
   mes,
   ano,
   onSuccess,
+  horasPreencherMinutos,
+  competenciaAte,
+  motivoInicial,
+  titulo,
 }: RegistrarPagamentoDialogProps) {
   const [horasTexto, setHorasTexto] = useState('')
   const [competenciaMes, setCompetenciaMes] = useState(mes)
@@ -83,21 +107,29 @@ export function RegistrarPagamentoDialog({
   const [motivo, setMotivo] = useState('')
   const [enviando, setEnviando] = useState(false)
   const [erro, setErro] = useState('')
+  // Hotfix 04 — quitação mensal exige confirmação explícita de pagamento em folha
+  const [confirmouPagamentoFolha, setConfirmouPagamentoFolha] = useState(false)
 
   const saldoDisponivel = funcionario?.saldoTotalMinutos ?? 0
 
   useEffect(() => {
     if (open) {
-      setHorasTexto('')
+      // Quitação mensal: horas já vêm preenchidas com o saldo integral elegível
+      setHorasTexto(
+        horasPreencherMinutos && horasPreencherMinutos > 0
+          ? minutesToTimeString(horasPreencherMinutos)
+          : '',
+      )
       setCompetenciaMes(mes)
       setCompetenciaAno(ano)
       setDataConfirmacao('')
       setReferenciaHolerite('')
       setValorPago('')
-      setMotivo('')
+      setMotivo(motivoInicial || '')
       setErro('')
+      setConfirmouPagamentoFolha(false)
     }
-  }, [open, mes, ano])
+  }, [open, mes, ano, horasPreencherMinutos, motivoInicial])
 
   const minutosInformados = useMemo(() => parseHorasParaMinutos(horasTexto), [horasTexto])
 
@@ -110,6 +142,9 @@ export function RegistrarPagamentoDialog({
       return `Pagamento maior que o saldo disponível (${minutesToTimeString(saldoDisponivel)}). Disponível: ${minutesToSignedString(saldoDisponivel)}.`
     if (!dataConfirmacao) return 'Informe a data da confirmação do pagamento em folha.'
     if (!motivo.trim()) return 'Informe o motivo do pagamento.'
+    // Hotfix 04 — quitação mensal exige o checkbox de confirmação em folha
+    if (competenciaAte && !confirmouPagamentoFolha)
+      return 'Confirme que as horas foram efetivamente pagas na folha de pagamento.'
     return ''
   }
 
@@ -133,6 +168,8 @@ export function RegistrarPagamentoDialog({
         valor_pago: valorPago.trim() ? parseFloat(valorPago.replace(',', '.')) : undefined,
         motivo: motivo.trim(),
         idempotencia,
+        // Hotfix 04 — limita a baixa FIFO à competência selecionada
+        competencia_ate: competenciaAte || undefined,
       })
       onSuccess()
       onOpenChange(false)
@@ -149,7 +186,7 @@ export function RegistrarPagamentoDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-bold text-amber-50">
             <Banknote className="w-4 h-4 text-[#D4AF37]" />
-            Registrar pagamento de banco de horas
+            {titulo || 'Registrar pagamento de banco de horas'}
           </DialogTitle>
           <DialogDescription className="text-xs text-slate-400">
             Confirmação de pagamento <strong className="text-amber-100">efetivo em folha</strong>:{' '}
@@ -157,6 +194,34 @@ export function RegistrarPagamentoDialog({
             <strong className="text-emerald-400">{minutesToSignedString(saldoDisponivel)}</strong>
           </DialogDescription>
         </DialogHeader>
+
+        {/* Hotfix 04 — resumo da quitação: saldo anterior, horas a pagar e saldo restante */}
+        {competenciaAte && (
+          <div className="rounded-xl border border-[#D4AF37]/25 bg-[#070B11] p-3 grid gap-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Saldo anterior (até a competência)</span>
+              <strong className="font-mono text-amber-100">
+                {minutesToSignedString(saldoDisponivel)}
+              </strong>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Horas a pagar (integral)</span>
+              <strong className="font-mono text-emerald-400">
+                {minutesToTimeString(minutosInformados ?? 0)}
+              </strong>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">Saldo restante do período quitado</span>
+              <strong className="font-mono text-amber-200">
+                {minutesToSignedString(saldoDisponivel - (minutosInformados ?? 0))}
+              </strong>
+            </div>
+            <p className="text-[10px] text-slate-500 mt-0.5">
+              Créditos posteriores a {competenciaAte.split('-').reverse().join('/')} permanecem no
+              banco de horas.
+            </p>
+          </div>
+        )}
 
         <div className="grid gap-3 py-1">
           <div className="grid grid-cols-2 gap-3">
@@ -192,7 +257,9 @@ export function RegistrarPagamentoDialog({
 
           <div className="grid grid-cols-2 gap-3">
             <div className="grid gap-1.5">
-              <Label className="text-xs text-amber-100">Competência do pagamento *</Label>
+              <Label className="text-xs text-amber-100">
+                {competenciaAte ? 'Competência quitada *' : 'Competência do pagamento *'}
+              </Label>
               <div className="flex gap-2">
                 <Select
                   value={String(competenciaMes)}
@@ -269,6 +336,26 @@ export function RegistrarPagamentoDialog({
             />
           </div>
 
+          {/* Hotfix 04 — confirmação obrigatória de pagamento efetivo em folha */}
+          {competenciaAte && (
+            <div className="flex items-start gap-2">
+              <Checkbox
+                id="pag-confirma-folha"
+                checked={confirmouPagamentoFolha}
+                onCheckedChange={(v) => setConfirmouPagamentoFolha(v === true)}
+                className="mt-0.5 border-[#D4AF37]/40 data-[state=checked]:bg-[#D4AF37] data-[state=checked]:text-slate-950"
+              />
+              <Label
+                htmlFor="pag-confirma-folha"
+                className="text-[11px] text-amber-100 leading-snug cursor-pointer font-normal"
+              >
+                Confirmo que as horas informadas foram{' '}
+                <strong className="text-amber-200">efetivamente pagas na folha de pagamento</strong>{' '}
+                referente a esta competência.
+              </Label>
+            </div>
+          )}
+
           {saldoDisponivel > 0 &&
             minutosInformados !== null &&
             minutosInformados <= saldoDisponivel && (
@@ -309,7 +396,7 @@ export function RegistrarPagamentoDialog({
             ) : (
               <Banknote className="w-3.5 h-3.5 mr-1.5" />
             )}
-            Confirmar pagamento
+            {competenciaAte ? 'Confirmar quitação' : 'Confirmar pagamento'}
           </Button>
         </DialogFooter>
       </DialogContent>

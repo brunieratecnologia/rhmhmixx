@@ -55,6 +55,8 @@ export interface FuncionarioBancoHorasResumo {
   cargoNome: string
   jornadaNome: string
   situacao: string
+  /** Hotfix 04 — regime de horas excedentes do colaborador (selo/botão de quitação mensal) */
+  regimeHorasExcedentes?: 'banco_horas_acumulativo' | 'pagamento_mensal'
   // Período selecionado
   creditosPeriodoMinutos: number
   creditosPeriodoFormatado: string
@@ -446,6 +448,8 @@ export async function carregarDadosRelatorioBancoHoras(
       cargoNome: func.expand?.cargo?.nome || 'Não definido',
       jornadaNome: func.expand?.jornada_atual?.nome || 'Padrão CLT',
       situacao: func.situacao || 'ativo',
+      regimeHorasExcedentes: (func as unknown as Record<string, unknown>)
+        .regime_horas_excedentes as 'banco_horas_acumulativo' | 'pagamento_mensal' | undefined,
       creditosPeriodoMinutos: creditosPeriodo,
       creditosPeriodoFormatado: `+${minutesToTimeString(creditosPeriodo)}`,
       debitosPeriodoMinutos: debitosPeriodo,

@@ -42,6 +42,7 @@ import {
   ShieldCheck,
   Info,
   Undo2,
+  CalendarCheck,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -49,6 +50,7 @@ import { Badge } from '@/components/ui/badge'
 import {
   RegistrarPagamentoDialog,
   EstornarPagamentoDialog,
+  QUITACAO_MENSAL_MOTIVO_PADRAO,
 } from '@/components/admin/BancoHorasPagamentoDialogs'
 import {
   Select,
@@ -128,6 +130,8 @@ export default function BancoHorasRelatorio() {
   // Item 8 — diálogos de registrar pagamento / estorno (só admin)
   const [pagamentoDialogOpen, setPagamentoDialogOpen] = useState(false)
   const [estornoDialogOpen, setEstornoDialogOpen] = useState(false)
+  // Hotfix 04 — quitação mensal do saldo da competência (regime pagamento_mensal)
+  const [quitacaoDialogOpen, setQuitacaoDialogOpen] = useState(false)
   const [pagamentoEstornoAlvo, setPagamentoEstornoAlvo] = useState<
     (ExtratoItemBancoHoras & { bancoHorasId?: string }) | null
   >(null)
@@ -144,6 +148,34 @@ export default function BancoHorasRelatorio() {
       return
     }
     setPagamentoDialogOpen(true)
+  }
+
+  // Hotfix 04 — quitação mensal: pré-preenche o pagamento com o saldo integral
+  // positivo elegível ATÉ a competência selecionada (competencia_ate limita a
+  // baixa FIFO e preserva créditos posteriores à competência).
+  const abrirQuitacaoCompetencia = () => {
+    if (!funcionarioSelecionado) return
+    if (funcionarioSelecionado.saldoTotalMinutos <= 0) {
+      toast({
+        title: 'Sem saldo a quitar',
+        description: `${funcionarioSelecionado.nome} não possui saldo positivo até a competência ${MESES[mes - 1]}/${ano}.`,
+        variant: 'destructive',
+      })
+      return
+    }
+    setQuitacaoDialogOpen(true)
+  }
+
+  // Hotfix 04 — após pagamento confirmado: recarrega o relatório e sincroniza
+  // o colaborador aberto no extrato com os novos saldo/extrato.
+  const recarregarPagamentoSucesso = async () => {
+    const data = await carregarRelatorio()
+    if (data && funcionarioSelecionado) {
+      const atualizado = data.funcionarios.find(
+        (f) => f.funcionario.id === funcionarioSelecionado.funcionario.id,
+      )
+      if (atualizado) setFuncionarioSelecionado(atualizado)
+    }
   }
 
   // Valor-hora do colaborador selecionado (visível exclusivamente para admin)
@@ -168,11 +200,12 @@ export default function BancoHorasRelatorio() {
   }, [isAdmin, relatorio])
 
   // Carregar relatório do backend
-  const carregarRelatorio = async () => {
+  const carregarRelatorio = async (): Promise<RelatorioBancoHorasGeral | null> => {
     setLoading(true)
     try {
       const data = await carregarDadosRelatorioBancoHoras(ano, mes)
       setRelatorio(data)
+      return data
     } catch (err: any) {
       console.error('Erro ao carregar relatório de banco de horas:', err)
       toast({
@@ -183,6 +216,7 @@ export default function BancoHorasRelatorio() {
     } finally {
       setLoading(false)
     }
+    return null
   }
 
   useEffect(() => {
@@ -325,6 +359,14 @@ export default function BancoHorasRelatorio() {
       className: 'bg-emerald-950 text-emerald-100 border-emerald-800',
     })
   }
+
+  // Hotfix 04 — último dia da competência selecionada (AAAA-MM-DD), enviado
+  // como competencia_ate: o pagamento só baixa créditos/débitos até essa data
+  // e créditos posteriores permanecem no banco de horas.
+  const competenciaSelecionadaISO = useMemo(() => {
+    const ultimoDia = new Date(Date.UTC(ano, mes, 0)).getUTCDate()
+    return `${ano}-${String(mes).padStart(2, '0')}-${String(ultimoDia).padStart(2, '0')}`
+  }, [ano, mes])
 
   // Filtragem dos itens de extrato no modal do colaborador selecionado
   const extratoItensFiltrados = useMemo(() => {
@@ -770,6 +812,12 @@ export default function BancoHorasRelatorio() {
                       <td className="py-3 px-4">
                         <div className="font-semibold text-amber-50 group-hover:text-[#E5C07B] transition-colors">
                           {funcResumo.nome}
+                          {funcResumo.regimeHorasExcedentes === 'pagamento_mensal' && (
+                            <span className="inline-flex items-center text-[9px] uppercase tracking-wide text-purple-300 font-bold bg-purple-950/60 border border-purple-600/30 px-1.5 py-0.2 rounded ml-1.5 align-middle">
+                              <CalendarCheck className="w-2.5 h-2.5 mr-1" />
+                              Pagamento mensal
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-2 mt-0.5">
                           {(funcResumo.creditosAbertosMinutosVencidos || 0) > 0 && (
@@ -893,6 +941,12 @@ export default function BancoHorasRelatorio() {
                   </DialogTitle>
                 </div>
                 <DialogDescription className="text-xs text-slate-400 mt-1">
+                  {funcionarioSelecionado?.regimeHorasExcedentes === 'pagamento_mensal' && (
+                    <Badge className="mr-1.5 align-middle bg-[#7C3AED]/20 text-purple-200 border border-purple-500/40 text-[10px] font-bold px-1.5 py-0.5">
+                      <CalendarCheck className="w-2.5 h-2.5 mr-1" />
+                      Pagamento mensal
+                    </Badge>
+                  )}
                   Colaborador:{' '}
                   <strong className="text-amber-100">{funcionarioSelecionado?.nome}</strong> •
                   Matrícula:{' '}
@@ -929,14 +983,27 @@ export default function BancoHorasRelatorio() {
               </span>
               <div className="flex items-center gap-2">
                 {isAdmin && funcionarioSelecionado && (
-                  <Button
-                    size="sm"
-                    onClick={abrirRegistrarPagamento}
-                    className="h-7 text-xs bg-gradient-to-r from-[#D4AF37] via-[#E5C07B] to-[#AA820A] text-slate-950 font-bold hover:brightness-110"
-                  >
-                    <Banknote className="w-3.5 h-3.5 mr-1" />
-                    Registrar pagamento
-                  </Button>
+                  <>
+                    {funcionarioSelecionado.regimeHorasExcedentes === 'pagamento_mensal' && (
+                      <Button
+                        size="sm"
+                        onClick={abrirQuitacaoCompetencia}
+                        disabled={processando}
+                        className="h-7 text-xs bg-[#7C3AED] text-amber-50 font-bold hover:bg-[#6D28D9] border border-purple-400/40"
+                      >
+                        <CalendarCheck className="w-3.5 h-3.5 mr-1" />
+                        Quitar saldo da competência
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      onClick={abrirRegistrarPagamento}
+                      className="h-7 text-xs bg-gradient-to-r from-[#D4AF37] via-[#E5C07B] to-[#AA820A] text-slate-950 font-bold hover:brightness-110"
+                    >
+                      <Banknote className="w-3.5 h-3.5 mr-1" />
+                      Registrar pagamento
+                    </Button>
+                  </>
                 )}
                 <Button
                   size="sm"
@@ -1125,6 +1192,18 @@ export default function BancoHorasRelatorio() {
             mes={mes}
             ano={ano}
             onSuccess={carregarRelatorio}
+          />
+          <RegistrarPagamentoDialog
+            open={quitacaoDialogOpen}
+            onOpenChange={setQuitacaoDialogOpen}
+            funcionario={funcionarioSelecionado}
+            mes={mes}
+            ano={ano}
+            titulo="Quitar saldo da competência"
+            horasPreencherMinutos={funcionarioSelecionado?.saldoTotalMinutos}
+            competenciaAte={competenciaSelecionadaISO}
+            motivoInicial={QUITACAO_MENSAL_MOTIVO_PADRAO}
+            onSuccess={recarregarPagamentoSucesso}
           />
           <EstornarPagamentoDialog
             open={estornoDialogOpen}

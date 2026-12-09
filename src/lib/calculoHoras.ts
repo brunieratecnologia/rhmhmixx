@@ -84,6 +84,7 @@ export interface DiaEspelhoCalculado {
   temAtestado: boolean
   temFerias: boolean
   temAusencia: boolean
+  minutosExtraAntesJornadaMinutos?: number
 }
 
 export interface ResumoEspelhoMensal {
@@ -99,6 +100,7 @@ export interface ResumoEspelhoMensal {
   totalBancoCreditoMinutos: number // Total de crédito para Banco de Horas (após saída prevista + folgas/feriados trabalhados)
   totalBancoDebitoMinutos: number // Total de débito para Banco de Horas (atrasos > 10m + faltas)
   totalVariacoesDebitoMinutos?: number // Cláusula 5: débitos por variações de marcação apuradas integralmente
+  totalExtraAntesJornadaMinutos?: number // Trabalho extraordinário real antes da entrada prevista
   totalOcorrencias: number
   totalMarcacoesIncompletas: number
   totalAtestados: number
@@ -359,6 +361,7 @@ export function calcularHorasRealizadas(
     retorno: string
     duracaoMinutos: number
   }
+  minutosTrabalhadosAntesDaEntrada?: number
 } {
   const listaFisica: MarcacaoInterpreta[] = []
 
@@ -637,6 +640,7 @@ export function calcularHorasRealizadas(
 
   // Cálculo de minutos trabalhados por blocos de entrada/saída
   let minutosTrabalhados = 0
+  let minutosTrabalhadosAntesDaEntrada = 0
 
   if (aplicarIntervaloAutomatico) {
     // Bloco 1: Entrada até Início do Intervalo
@@ -660,7 +664,13 @@ export function calcularHorasRealizadas(
 
     minutosTrabalhados = bloco1 + bloco2
   } else {
-    for (let i = 0; i < listaFinal.length - 1; i += 2) {
+    // Emparelhamento em blocos (entrada→saída, entrada→saída, ...), SEM misturar blocos:
+    // o intervalo em aberto entre um par e o próximo (ex.: 07:00–09:00 entre uma entrada
+    // extraordinária e a entrada da jornada) NÃO é tempo trabalhado — é descontado da presença.
+    // Ex. válido (ID 5, terça): 06:00→07:00 | 09:00→18:00 com intervalo 12:00–13:30
+    //   = presença 9h − intervalo 1h30 = 7h30 dentro da jornada + 1h extraordinária = 8h30 total.
+    const blocos: { inicio: number; fim: number }[] = []
+    for (let i = 0; i + 1 < listaFinal.length; i += 2) {
       const tInicio = timeStringToMinutes(listaFinal[i].horario)
       let tFim = timeStringToMinutes(listaFinal[i + 1].horario)
 
@@ -668,9 +678,36 @@ export function calcularHorasRealizadas(
         tFim += 24 * 60
       }
 
-      const diff = tFim - tInicio
-      if (diff > 0) {
-        minutosTrabalhados += diff
+      if (tFim > tInicio) {
+        blocos.push({ inicio: tInicio, fim: tFim })
+      }
+    }
+
+    // Soma efetiva por fatias: sobre cada minuto de presença, subtrai o intervalo
+    // CONTRATUAL coberto (12:00–13:30). Só desconta a fração do intervalo que cai
+    // efetivamente dentro de um bloco de presença — sem desconto duplicado.
+    let presencaTotal = 0
+    let intervaloCoberto = 0
+    for (const bloco of blocos) {
+      presencaTotal += bloco.fim - bloco.inicio
+      if (temIntervaloConfigurado && duracaoIntervaloMin > 0) {
+        const intersecao = Math.min(bloco.fim, intFimMin) - Math.max(bloco.inicio, intIniMin)
+        if (intersecao > 0) {
+          intervaloCoberto += intersecao
+        }
+      }
+    }
+    minutosTrabalhados = Math.max(0, presencaTotal - intervaloCoberto)
+
+    // Trabalho extraordinário ANTES da entrada prevista (blocos que terminam até a entrada):
+    // permanece contabilizado no total trabalhado, mas é reportado à parte para o banco de
+    // horas, evitando que a primeira batida antecipada gere hora extra integral por engano.
+    if (horaEntradaRef) {
+      const minEntradaPrev = timeStringToMinutes(horaEntradaRef)
+      for (const bloco of blocos) {
+        if (bloco.fim <= minEntradaPrev) {
+          minutosTrabalhadosAntesDaEntrada += bloco.fim - bloco.inicio
+        }
       }
     }
   }
@@ -690,6 +727,8 @@ export function calcularHorasRealizadas(
     isIncompleto,
     intervaloAutomaticoAplicado: aplicarIntervaloAutomatico,
     intervaloInfo,
+    minutosTrabalhadosAntesDaEntrada:
+      minutosTrabalhadosAntesDaEntrada > 0 ? minutosTrabalhadosAntesDaEntrada : undefined,
   }
 }
 
@@ -758,6 +797,7 @@ export function construirEspelhoMensal(params: {
   let totalBancoCreditoMinutos = 0
   let totalBancoDebitoMinutos = 0
   let totalVariacoesDebitoMinutos = 0
+  let totalExtraAntesJornadaMinutos = 0
   let totalOcorrencias = 0
   let totalMarcacoesIncompletas = 0
   let totalAtestados = 0
@@ -821,6 +861,7 @@ export function construirEspelhoMensal(params: {
       isIncompleto,
       intervaloAutomaticoAplicado,
       intervaloInfo,
+      minutosTrabalhadosAntesDaEntrada,
     } = calcularHorasRealizadas(regsDoDia, tratamentosDoDia, jornadaVigente, {
       ehDiaFolga: ehDiaFolga || ehFeriado,
       diaSigla,
@@ -1098,22 +1139,37 @@ export function construirEspelhoMensal(params: {
         }
       }
 
-      // b) Crédito por Antecedência na Entrada (Regra dos 30 minutos):
-      // Apenas se primeira marcação for 30 minutos ou mais antes da entrada prevista
+      // b) Crédito por Antecedência na Entrada (Regra dos 30 minutos, compatível com batidas múltiplas):
+      // O crédito considera APENAS o tempo efetivamente trabalhado fora da jornada (blocos de
+      // presença que terminam até a entrada prevista) — nunca o intervalo livre entre a chegada
+      // antecipada e o início da jornada. Ex.: batidas 06:00 e 07:00 com jornada às 09:00
+      // creditam 1h (trabalho extraordinário real), e não as 3h de antecipação bruta.
       if (horaEntradaPrevista) {
-        const primeiraMarcacao = marcacoesValidas[0]
-        const minEntradaReal = timeStringToMinutes(primeiraMarcacao.horario)
+        const minExtraAntesJornada = minutosTrabalhadosAntesDaEntrada || 0
 
-        if (minEntradaReal < minEntradaPrev) {
-          const minutosAntecipados = minEntradaPrev - minEntradaReal
-          if (minutosAntecipados >= 30) {
-            horasBancoCreditoAntecipacaoMinutos = minutosAntecipados
-            ocorrencias.push({
-              tipo: 'extra',
-              descricao: `Entrada antecipada (${primeiraMarcacao.horario} vs previsto ${horaEntradaPrevista.slice(0, 5)}: +${minutosAntecipados}m) — antecipação ≥30min`,
-              severidade: 'baixo',
-              minutos: minutosAntecipados,
-            })
+        if (minExtraAntesJornada > 0 && minExtraAntesJornada >= 30) {
+          horasBancoCreditoAntecipacaoMinutos = minExtraAntesJornada
+          ocorrencias.push({
+            tipo: 'extra',
+            descricao: `Trabalho extraordinário antes da entrada prevista (+${minExtraAntesJornada}m) — crédito apenas do tempo efetivamente trabalhado fora da jornada`,
+            severidade: 'baixo',
+            minutos: minExtraAntesJornada,
+          })
+        } else {
+          const primeiraMarcacao = marcacoesValidas[0]
+          const minEntradaReal = timeStringToMinutes(primeiraMarcacao.horario)
+
+          if (minEntradaReal < minEntradaPrev) {
+            const minutosAntecipados = minEntradaPrev - minEntradaReal
+            if (minutosAntecipados >= 30 && minExtraAntesJornada <= 0) {
+              horasBancoCreditoAntecipacaoMinutos = minutosAntecipados
+              ocorrencias.push({
+                tipo: 'extra',
+                descricao: `Entrada antecipada (${primeiraMarcacao.horario} vs previsto ${horaEntradaPrevista.slice(0, 5)}: +${minutosAntecipados}m) — antecipação ≥30min`,
+                severidade: 'baixo',
+                minutos: minutosAntecipados,
+              })
+            }
           }
         }
       }
@@ -1129,6 +1185,10 @@ export function construirEspelhoMensal(params: {
       }
     } else if (diferencaMinutos > 0) {
       horasBancoCreditoMinutos = diferencaMinutos
+    }
+
+    if (minutosTrabalhadosAntesDaEntrada && minutosTrabalhadosAntesDaEntrada > 0) {
+      totalExtraAntesJornadaMinutos += minutosTrabalhadosAntesDaEntrada
     }
 
     if (horasBancoCreditoMinutos > 0) {
@@ -1225,6 +1285,10 @@ export function construirEspelhoMensal(params: {
       variacoesToleradasMinutos:
         variacoesToleradasMinutos > 0 ? variacoesToleradasMinutos : undefined,
       variacoesDebitoMinutos: variacoesDebitoMinutos > 0 ? variacoesDebitoMinutos : undefined,
+      minutosExtraAntesJornadaMinutos:
+        minutosTrabalhadosAntesDaEntrada && minutosTrabalhadosAntesDaEntrada > 0
+          ? minutosTrabalhadosAntesDaEntrada
+          : undefined,
       ocorrencias,
       temAtestado: Boolean(ausenciaMatch && ausenciaMatch.categoria === 'atestado'),
       temFerias: Boolean(feriasMatch),
@@ -1246,6 +1310,8 @@ export function construirEspelhoMensal(params: {
     totalBancoDebitoMinutos,
     totalVariacoesDebitoMinutos:
       totalVariacoesDebitoMinutos > 0 ? totalVariacoesDebitoMinutos : undefined,
+    totalExtraAntesJornadaMinutos:
+      totalExtraAntesJornadaMinutos > 0 ? totalExtraAntesJornadaMinutos : undefined,
     totalOcorrencias,
     totalMarcacoesIncompletas,
     totalAtestados,

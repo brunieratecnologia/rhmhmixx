@@ -512,3 +512,70 @@ describe('Novas Regras de Ponto (Deduplicação, Tolerância 10m e Banco de Hora
     expect(diaG?.horasBancoDebitoMinutos).toBe(0)
   })
 })
+
+describe('Caso de validação obrigatória — funcionário ID 5, Jornada 1, terça-feira (4 batidas + intervalo)', () => {
+  // Jornada 1 do caso: terça-feira 09:00 às 18:00, intervalo habitual 12:00–13:30 (9h presença, 7h30 líquidas)
+  const jornada1: Jornada = {
+    id: 'jornada-1',
+    nome: 'Jornada 1 — Comercial 09h às 18h',
+    dias_trabalho: ['seg', 'ter', 'qua', 'qui', 'sex'],
+    dias_folga: ['sab', 'dom'],
+    hora_entrada: '09:00',
+    hora_inicio_intervalo: '12:00',
+    hora_retorno_intervalo: '13:30',
+    hora_saida: '18:00',
+    duracao_jornada_min: 450, // 7h30
+    atravessa_meia_noite: false,
+    created: '',
+    updated: '',
+  }
+
+  // Terça-feira 03/11/2026 (competência de novembro)
+  const dia = '2026-11-03'
+  const offsets: Record<string, number> = { '06:00': 9, '07:00': 10, '09:00': 12, '18:00': 21 }
+  const registro = (id: string, hhmm: string) => ({
+    id,
+    funcionario: 'func-id-5',
+    data_utc: dia,
+    hora_utc: `${hhmm}:00`,
+    timestamp_utc: `2026-11-03T${String(offsets[hhmm]).padStart(2, '0')}:00:00.000Z`,
+    origem: 'terminal' as const,
+    created: '',
+    updated: '',
+  })
+
+  it('Extraordinário 1h, dentro da jornada 7h30, total 8h30 e crédito de +1h (não 3h)', () => {
+    const espelho = construirEspelhoMensal({
+      ano: 2026,
+      mes: 11,
+      jornadaAtual: jornada1,
+      historicoJornadas: [],
+      registrosMes: [
+        registro('b1', '06:00'), // entrada extraordinária
+        registro('b2', '07:00'), // saída do trabalho extraordinário
+        registro('b3', '09:00'), // entrada da jornada
+        registro('b4', '18:00'), // saída final
+      ],
+      tratamentosMes: [],
+      ausenciasMes: [],
+      feriasMes: [],
+    })
+
+    const diaCasado = espelho.dias.find((d) => d.data === dia)
+    expect(diaCasado).toBeDefined()
+    // Total trabalhado: 06:00→07:00 (1h) + 09:00→18:00 (9h) − intervalo 12:00→13:30 (1h30) = 8h30
+    expect(diaCasado?.realizadoMinutos).toBe(510) // 8h30
+    expect(diaCasado?.realizadoFormatado).toBe('08:30')
+    // Dentro da jornada: 7h30 (previsto integral cumprido)
+    expect(diaCasado?.previstoMinutos).toBe(450) // 7h30
+    expect(diaCasado?.diferencaFormatada).toBe('+01:00')
+    expect(diaCasado?.variacoesDebitoMinutos).toBeUndefined()
+    // Crédito: APENAS a 1h extraordinária real antes da jornada — NUNCA as 3h até as 09:00
+    expect(diaCasado?.minutosExtraAntesJornadaMinutos).toBe(60)
+    expect(diaCasado?.horasBancoCreditoAntecipacaoMinutos).toBe(60)
+    expect(diaCasado?.horasBancoCreditoMinutos).toBe(60)
+    expect(diaCasado?.horasBancoCreditoFormatado).toBe('+01:00')
+    // O intervalo entre 07:00 e 09:00 (2h) não pode entrar como trabalhado nem como crédito
+    expect(diaCasado?.horasBancoCreditoMinutos).not.toBe(180)
+  })
+})

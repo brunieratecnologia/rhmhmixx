@@ -34,6 +34,9 @@ const MESES = [
 
 const DOURADO_RGB = { r: 212, g: 175, b: 55 } // #D4AF37
 const ROXO_RGB = { r: 124, g: 58, b: 237 } // #7C3AED
+// jspdf-autotable espera tuplas [r,g,b] no estilo Color — objetos com chaves r/g/b falham no typecheck
+const DOURADO_TUPLE = [DOURADO_RGB.r, DOURADO_RGB.g, DOURADO_RGB.b] as [number, number, number]
+const ROXO_TUPLE = [ROXO_RGB.r, ROXO_RGB.g, ROXO_RGB.b] as [number, number, number]
 
 const EMPRESA_PADRAO = 'MH MIXX AÇAÍ E FRUTAS CONGELADAS'
 
@@ -203,7 +206,7 @@ export function gerarPdfRelatorioHorasExtras(
     theme: 'grid',
     styles: { fontSize: 7.2, cellPadding: 1.4, overflow: 'linebreak', lineWidth: 0.15 },
     headStyles: {
-      fillColor: DOURADO_RGB,
+      fillColor: DOURADO_TUPLE,
       textColor: [25, 22, 5],
       fontStyle: 'bold',
       fontSize: 7.2,
@@ -338,7 +341,7 @@ export function gerarPdfExtratoIndividual(
     theme: 'grid',
     styles: { fontSize: 7.2, cellPadding: 1.4, overflow: 'linebreak', lineWidth: 0.15 },
     headStyles: {
-      fillColor: ROXO_RGB,
+      fillColor: ROXO_TUPLE,
       textColor: [255, 255, 255],
       fontStyle: 'bold',
       fontSize: 7.2,

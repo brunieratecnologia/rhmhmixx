@@ -6,8 +6,13 @@ import {
   RelatorioBancoHorasGeral,
   FuncionarioBancoHorasResumo,
   ExtratoItemBancoHoras,
+  CreditoAbertoBancoHoras,
 } from '@/services/bancoHorasRelatorioService'
-import { formatBRDate } from '@/lib/formatters'
+// Recurso interno (menu Horas Extras removido — item 7): constantes da CLT
+// reutilizadas para estimar o valor a pagar dos créditos vencidos (HE +50%)
+import { DIVISOR_CLT, ADICIONAL_HE } from '@/services/horasExtrasRelatorioService'
+import { formatBRDate, formatBRCurrency } from '@/lib/formatters'
+import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/hooks/use-toast'
 import {
   Clock,
@@ -75,6 +80,8 @@ type SortOrder = 'asc' | 'desc'
 export default function BancoHorasRelatorio() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { toast } = useToast()
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'admin'
 
   const now = new Date()
   const initialAno = parseInt(searchParams.get('ano') || String(now.getFullYear()), 10)
@@ -101,6 +108,36 @@ export default function BancoHorasRelatorio() {
   const [extratoFiltroCompetencia, setExtratoFiltroCompetencia] = useState<'mes_atual' | 'todas'>(
     'mes_atual',
   )
+
+  // Cláusula 8 — mapa id → crédito em aberto (para selo "Vencido — a pagar HE +50%" no extrato)
+  const creditosAbertosPorId = useMemo(() => {
+    const mapa = new Map<string, CreditoAbertoBancoHoras>()
+    for (const c of funcionarioSelecionado?.creditosAbertos || []) {
+      mapa.set(c.id, c)
+    }
+    return mapa
+  }, [funcionarioSelecionado])
+
+  // Valor-hora do colaborador selecionado (visível exclusivamente para admin)
+  const valorHoraSelecionado = useMemo(() => {
+    const salario = funcionarioSelecionado?.funcionario?.salario_contratual
+    if (!isAdmin || !salario || salario <= 0) return undefined
+    return salario / DIVISOR_CLT
+  }, [isAdmin, funcionarioSelecionado])
+
+  // Total estimado em R$ dos créditos vencidos (só admin, somando os ativos)
+  const totalValorEstimadoVencidos = useMemo(() => {
+    if (!isAdmin || !relatorio) return undefined
+    let total = 0
+    for (const f of relatorio.funcionarios) {
+      const salario = f.funcionario?.salario_contratual
+      if (f.situacao === 'desligado' || !salario || salario <= 0) continue
+      const vencidos = f.creditosAbertosMinutosVencidos || 0
+      if (vencidos <= 0) continue
+      total += (vencidos / 60) * (salario / DIVISOR_CLT) * ADICIONAL_HE
+    }
+    return total > 0 ? total : undefined
+  }, [isAdmin, relatorio])
 
   // Carregar relatório do backend
   const carregarRelatorio = async () => {
@@ -353,7 +390,7 @@ export default function BancoHorasRelatorio() {
       </div>
 
       {/* 2. Cards de Resumo Corporativo no Topo */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         {/* Card 1: Total de Créditos do Período */}
         <div className="relative overflow-hidden rounded-2xl bg-[#0F1624] border border-[#D4AF37]/20 p-4 sm:p-5 shadow-lg group hover:border-emerald-500/40 transition-all">
           <div className="flex items-center justify-between">
@@ -445,6 +482,35 @@ export default function BancoHorasRelatorio() {
             </p>
           </div>
           <div className="absolute -right-6 -bottom-6 w-24 h-24 bg-amber-500/5 rounded-full blur-xl pointer-events-none" />
+        </div>
+
+        {/* Card 5: Créditos Vencidos (>6 meses) — a pagar HE +50% (Cláusula 8) */}
+        <div className="relative overflow-hidden rounded-2xl bg-[#0F1624] border border-[#D4AF37]/20 p-4 sm:p-5 shadow-lg group hover:border-orange-500/40 transition-all">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold tracking-wider text-slate-400 uppercase">
+              Vencidos (&gt;6 meses)
+            </span>
+            <div className="w-8 h-8 rounded-lg bg-orange-500/10 border border-orange-500/20 flex items-center justify-center text-orange-400">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+          </div>
+          <div className="mt-3">
+            <span className="text-2xl sm:text-3xl font-extrabold font-mono text-orange-400">
+              {loading ? '---' : relatorio?.totalCreditosAbertosVencidosFormatado || '00:00'}
+            </span>
+            <p className="text-[11px] text-orange-300/80 mt-1 font-semibold">
+              Vencido — a pagar HE +50%
+            </p>
+            {isAdmin && totalValorEstimadoVencidos !== undefined && (
+              <p className="text-[11px] text-slate-400 mt-1">
+                Estimativa:{' '}
+                <span className="text-orange-300 font-bold">
+                  {formatBRCurrency(totalValorEstimadoVencidos)}
+                </span>
+              </p>
+            )}
+          </div>
+          <div className="absolute -right-6 -bottom-6 w-24 h-24 bg-orange-500/5 rounded-full blur-xl pointer-events-none" />
         </div>
       </div>
 
@@ -678,6 +744,12 @@ export default function BancoHorasRelatorio() {
                           {funcResumo.nome}
                         </div>
                         <div className="flex items-center gap-2 mt-0.5">
+                          {(funcResumo.creditosAbertosMinutosVencidos || 0) > 0 && (
+                            <span className="inline-flex items-center text-[10px] text-orange-300 font-bold bg-orange-950/60 border border-orange-600/30 px-1.5 py-0.2 rounded">
+                              <AlertTriangle className="w-2.5 h-2.5 mr-1 text-orange-400" />
+                              Vencido — a pagar HE +50%
+                            </span>
+                          )}
                           {funcResumo.totalAtrasosPeriodo > 0 && (
                             <span className="inline-flex items-center text-[10px] text-amber-400/90 font-medium bg-amber-950/60 border border-amber-600/30 px-1.5 py-0.2 rounded">
                               <AlertTriangle className="w-2.5 h-2.5 mr-1 text-amber-400" />
@@ -911,6 +983,23 @@ export default function BancoHorasRelatorio() {
                           </td>
                           <td className="py-2.5 px-3 text-slate-300">
                             <div>{item.descricao}</div>
+                            {isCredito && creditosAbertosPorId.get(item.id)?.vencido && (
+                              <div className="text-[10px] text-orange-300 font-bold mt-0.5 flex flex-wrap items-center gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>Vencido — a pagar HE +50%</span>
+                                {valorHoraSelecionado !== undefined && (
+                                  <span className="text-orange-200">
+                                    (
+                                    {formatBRCurrency(
+                                      (creditosAbertosPorId.get(item.id)!.minutosAbertos / 60) *
+                                        valorHoraSelecionado *
+                                        ADICIONAL_HE,
+                                    )}
+                                    )
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             {item.atrasoOcorrencia && (
                               <div className="text-[10px] text-amber-400 mt-0.5 flex items-center gap-1">
                                 <AlertTriangle className="w-3 h-3 shrink-0" />

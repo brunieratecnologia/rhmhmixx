@@ -27,7 +27,6 @@ import TerminalPonto from '@/pages/terminal/TerminalPonto'
 import EspelhoPonto from '@/pages/admin/EspelhoPonto'
 import ConferenciaPonto from '@/pages/admin/ConferenciaPonto'
 import BancoHorasRelatorio from '@/pages/admin/BancoHorasRelatorio'
-import HorasExtrasRelatorio from '@/pages/admin/HorasExtrasRelatorio'
 import Ferias from '@/pages/admin/Ferias'
 import { FeriasErrorBoundary } from '@/components/admin/FeriasErrorBoundary'
 import Ausencias from '@/pages/admin/Ausencias'
@@ -81,7 +80,8 @@ export default function App() {
               <Route path="espelho-ponto" element={<EspelhoPonto />} />
               <Route path="conferencia-ponto" element={<ConferenciaPonto />} />
               <Route path="banco-horas" element={<BancoHorasRelatorio />} />
-              <Route path="horas-extras" element={<HorasExtrasRelatorio />} />
+              {/* Item 7: página Horas Extras removida do menu — rota mantida redirecionando ao Banco de Horas */}
+              <Route path="horas-extras" element={<Navigate to="/admin/banco-horas" replace />} />
               <Route path="documentos" element={<DocumentosPage />} />
               <Route path="holerites" element={<HoleritesPage />} />
               <Route

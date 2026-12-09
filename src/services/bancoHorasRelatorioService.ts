@@ -67,6 +67,11 @@ export interface FuncionarioBancoHorasResumo {
   totalAtrasosPeriodo: number
   // Extrato completo ordenado por data (todas as competências até a data de corte)
   extrato: ExtratoItemBancoHoras[]
+  // Cláusula 8 — créditos em aberto (FIFO): vencidos (>6 meses) a pagar como HE +50%
+  creditosAbertosMinutosNoPrazo?: number
+  creditosAbertosMinutosVencidos?: number
+  creditosAbertosMinutosVencidosFormatado?: string
+  creditosAbertos?: CreditoAbertoBancoHoras[]
 }
 
 export interface RelatorioBancoHorasGeral {
@@ -81,6 +86,11 @@ export interface RelatorioBancoHorasGeral {
   saldoGeralEmpresaFormatado: string
   funcionariosSaldoNegativoCount: number
   totalFuncionariosAtivos: number
+  // Cláusula 8 — totais de créditos em aberto (FIFO): vencidos a pagar HE +50%
+  totalCreditosAbertosVencidosMinutos?: number
+  totalCreditosAbertosVencidosFormatado?: string
+  totalCreditosAbertosNoPrazoMinutos?: number
+  totalCreditosAbertosNoPrazoFormatado?: string
 }
 
 /**
@@ -281,6 +291,8 @@ export async function carregarDadosRelatorioBancoHoras(
   let totalCreditosMinutosGeral = 0
   let totalDebitosMinutosGeral = 0
   let funcionariosNegativos = 0
+  let totalAbertosVencidosGeral = 0
+  let totalAbertosNoPrazoGeral = 0
 
   for (const func of todosFuncionarios) {
     const regsTodos = registrosPorFunc.get(func.id) || []
@@ -376,6 +388,10 @@ export async function carregarDadosRelatorioBancoHoras(
     let atrasosCount = 0
     let saldoAnteriorAcumulado = 0
 
+    // Cláusula 8: créditos ainda em aberto (FIFO), separando vencidos (>6 meses,
+    // a pagar como hora extra +50%) dos que ainda estão dentro do prazo
+    const creditosAbertos = calcularCreditosAbertosBancoHoras(extratoCompleto, hojeISOBrasil())
+
     // extratoCompleto vem do MAIS RECENTE para o mais antigo: o "Saldo Anterior" é
     // o saldo acumulado do ÚLTIMO item (cronologicamente) antes do início da
     // competência consultada — ou seja, o primeiro item encontrado na varredura.
@@ -410,6 +426,8 @@ export async function carregarDadosRelatorioBancoHoras(
     if (func.situacao !== 'desligado') {
       totalCreditosMinutosGeral += creditosPeriodo
       totalDebitosMinutosGeral += debitosPeriodo
+      totalAbertosVencidosGeral += creditosAbertos.minutosAbertosVencidos
+      totalAbertosNoPrazoGeral += creditosAbertos.minutosAbertosNoPrazo
       if (saldoHistoricoTotal < 0) {
         funcionariosNegativos++
       }
@@ -435,6 +453,12 @@ export async function carregarDadosRelatorioBancoHoras(
       saldoTotalFormatado: minutesToSignedString(saldoHistoricoTotal),
       totalAtrasosPeriodo: atrasosCount,
       extrato: extratoCompleto,
+      creditosAbertosMinutosNoPrazo: creditosAbertos.minutosAbertosNoPrazo,
+      creditosAbertosMinutosVencidos: creditosAbertos.minutosAbertosVencidos,
+      creditosAbertosMinutosVencidosFormatado: minutesToTimeString(
+        creditosAbertos.minutosAbertosVencidos,
+      ),
+      creditosAbertos: creditosAbertos.creditos,
     })
   }
 
@@ -453,6 +477,10 @@ export async function carregarDadosRelatorioBancoHoras(
     saldoGeralEmpresaFormatado: minutesToSignedString(saldoGeralEmpresa),
     funcionariosSaldoNegativoCount: funcionariosNegativos,
     totalFuncionariosAtivos: totalAtivos,
+    totalCreditosAbertosVencidosMinutos: totalAbertosVencidosGeral,
+    totalCreditosAbertosVencidosFormatado: minutesToTimeString(totalAbertosVencidosGeral),
+    totalCreditosAbertosNoPrazoMinutos: totalAbertosNoPrazoGeral,
+    totalCreditosAbertosNoPrazoFormatado: minutesToTimeString(totalAbertosNoPrazoGeral),
   }
 }
 

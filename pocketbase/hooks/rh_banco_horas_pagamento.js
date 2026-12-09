@@ -46,6 +46,16 @@ routerAdd(
     const motivo = (body.motivo || '').toString().trim()
     const idempotencia = (body.idempotencia || '').toString().trim()
     const valorPago = parseFloat(body.valor_pago)
+    // Hotfix 03 — competência quitada (último dia do mês, AAAA-MM-DD). Quando
+    // informada, só créditos/débitos até essa data entram no cálculo: créditos
+    // posteriores à competência NUNCA são baixados por este pagamento.
+    const competenciaAte = (body.competencia_ate || '').toString().trim()
+    if (competenciaAte && !/^\d{4}-\d{2}-\d{2}$/.test(competenciaAte)) {
+      return e.json(400, {
+        success: false,
+        message: 'Competência inválida. Use o formato AAAA-MM-DD.',
+      })
+    }
 
     if (
       !funcionarioId ||
@@ -124,6 +134,7 @@ routerAdd(
       const tipo = l.getString('tipo')
       const minutosRec = l.getInt('minutos')
       const dataRef = (l.getString('data_referencia') || '').slice(0, 10)
+      if (competenciaAte && dataRef > competenciaAte) continue
       if (
         tipo === 'credito' ||
         tipo === 'estorno' ||
@@ -208,7 +219,7 @@ routerAdd(
 
     // ---- Persistência do pagamento ----
     const col = $app.findCollectionByNameOrId('banco_horas')
-    const parts = dataConfirmacaoFolha.split('-')
+    const parts = (competenciaAte || dataConfirmacaoFolha).split('-')
     const rec = new Record(col)
     rec.set('funcionario', func.id)
     rec.set('data_referencia', dataConfirmacaoFolha)

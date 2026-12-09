@@ -21,6 +21,7 @@ import {
 } from '@/lib/calculoHoras'
 import { executarTestesIntervaloAutomatico } from '@/lib/calculoHoras.test'
 import { formatBRDate } from '@/lib/formatters'
+import { gerarPdfEspelhoFuncionario, gerarPdfEspelhoColetivo } from '@/services/pdfEspelhoPonto'
 import { useToast } from '@/hooks/use-toast'
 import pb from '@/lib/pocketbase/client'
 import {
@@ -142,10 +143,14 @@ export default function EspelhoPonto() {
   const [salvandoAtestado, setSalvandoAtestado] = useState(false)
   const [feriadosDoAno, setFeriadosDoAno] = useState<Feriado[]>([])
 
-  // Após o diálogo de impressão fechar, sair do modo lote para que um novo
-  // Ctrl+P não reimprima as folhas de uma competência antiga já trocada na tela
+  // Após o diálogo de impressão fechar, limpar o modo lote e as folhas compiladas
+  // para que um novo Ctrl+P não reimprima folhas de uma competência já trocada na tela
   useEffect(() => {
-    const resetarModoImpressao = () => setModoImpressaoLote(false)
+    const resetarModoImpressao = () => {
+      setModoImpressaoLote(false)
+      setFolhasLote([])
+      setCarregandoLote(false)
+    }
     window.addEventListener('afterprint', resetarModoImpressao)
     return () => window.removeEventListener('afterprint', resetarModoImpressao)
   }, [])
@@ -348,32 +353,96 @@ export default function EspelhoPonto() {
     document.body.removeChild(link)
   }
 
-  // Exportar / Imprimir PDF Individual (do funcionário selecionado)
-  const handlePrintPDF = () => {
-    setModoImpressaoLote(false)
-    // Renderização SÍNCRONA da folha do mês/ano selecionados antes de window.print():
-    // garante que o DOM já contém o espelho da competência escolhida no instante da impressão
-    flushSync(() => {
-      // força re-render síncrono com o estado já atualizado (sem modo lote)
-    })
-    window.print()
+  // Baixar PDF individual do funcionário selecionado (competência selecionada)
+  const handleBaixarPdfIndividual = async () => {
+    if (!funcionarioAtual || diasEspelho.length === 0) return
+    try {
+      await gerarPdfEspelhoFuncionario({
+        funcionario: funcionarioAtual,
+        dias: diasEspelho,
+        resumo,
+        empresaInfo,
+        ano,
+        mes,
+      })
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF do espelho:', err)
+      toast({
+        title: 'Erro ao gerar PDF',
+        description: err?.message || 'Falha ao gerar o PDF do espelho de ponto.',
+        variant: 'destructive',
+      })
+    }
   }
 
-  /** Aciona o diálogo de impressão imediatamente após o DOM montar as folhas em lote. */
-  const dispararImpressaoLote = useCallback(() => {
-    // window.print() é síncrono: o evento 'afterprint' (registrado no mount) sai do modo lote
-    window.print()
-    setCarregandoLote(false)
-  }, [])
+  // Baixar PDF coletivo: 1 clique, cada funcionário começa em nova página
+  const handleBaixarPdfColetivo = async () => {
+    setCarregandoLote(true)
+    try {
+      toast({
+        title: 'Gerando PDF coletivo das folhas...',
+        description: 'Compilando os espelhos de todos os funcionários com vínculo na competência.',
+      })
 
-  // Imprimir Folhas do Mês em Lote (Todos os funcionários ativos da competência)
+      const [dadosLote, feriadosList, emp] = await Promise.all([
+        espelhoPontoService.getDadosEspelhoEmMassa(ano, mes, true),
+        feriadosService.listByAno(ano, true).catch(() => [] as Feriado[]),
+        empresaService.get().catch(() => null),
+      ])
+
+      const folhas: FolhaFuncionarioLote[] = []
+      for (const func of dadosLote.funcionarios) {
+        const d = dadosLote.dadosPorFuncionario.get(func.id)
+        if (!d) continue
+        const calc = construirEspelhoMensal({
+          ano,
+          mes,
+          jornadaAtual: func.expand?.jornada_atual || null,
+          historicoJornadas: d.historicoJornadas,
+          registrosMes: d.registros,
+          tratamentosMes: d.tratamentos,
+          ausenciasMes: d.ausencias,
+          feriasMes: d.ferias,
+          feriados: feriadosList,
+        })
+        folhas.push({ funcionario: func, dias: calc.dias, resumo: calc.resumo })
+      }
+
+      if (folhas.length === 0) {
+        toast({
+          title: 'Nenhuma folha encontrada',
+          description: 'Não há funcionários com vínculo nesta competência.',
+        })
+        return
+      }
+
+      await gerarPdfEspelhoColetivo({ folhas, empresaInfo: emp, ano, mes })
+
+      toast({
+        title: 'PDF coletivo gerado',
+        description: `${folhas.length} folha(s) exportada(s) — uma por página inicial por colaborador.`,
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      })
+    } catch (err: any) {
+      console.error('Erro ao gerar PDF coletivo das folhas:', err)
+      toast({
+        title: 'Erro ao gerar PDF coletivo',
+        description: err?.message || 'Falha ao compilar folhas dos colaboradores.',
+        variant: 'destructive',
+      })
+    } finally {
+      setCarregandoLote(false)
+    }
+  }
+
+  // Imprimir Folhas do Mês em Lote (funcionários com vínculo na competência)
   const handleImprimirFolhasMesLote = async () => {
     setCarregandoLote(true)
     try {
       toast({
         title: 'Gerando folhas do mês em lote...',
         description:
-          'Compilando os dados e apurações de todos os funcionários ativos para impressão.',
+          'Compilando os dados e apurações de todos os funcionários com vínculo na competência.',
       })
 
       const [dadosLote, feriadosList, emp] = await Promise.all([
@@ -409,14 +478,14 @@ export default function EspelhoPonto() {
         })
       }
 
-      setFolhasLote(compilados)
-      setModoImpressaoLote(true)
-
-      // Dar um tempo para o React montar todos os componentes de impressão antes de disparar o diálogo nativo
-      setTimeout(() => {
-        window.print()
-        setCarregandoLote(false)
-      }, 350)
+      // Renderização SÍNCRONA: monta o DOM das folhas antes do diálogo nativo,
+      // usando o mês efetivamente selecionado (estado `ano`/`mes`), sem setTimeout
+      flushSync(() => {
+        setFolhasLote(compilados)
+        setModoImpressaoLote(true)
+      })
+      window.print()
+      // Limpeza fica por conta do handler 'afterprint' registrado no mount
     } catch (err: any) {
       console.error('Erro ao gerar impressão em lote das folhas:', err)
       toast({
@@ -715,16 +784,37 @@ export default function EspelhoPonto() {
             CSV
           </Button>
 
-          {/* Imprimir / PDF Individual */}
+          {/* Baixar PDF Individual (competência selecionada) */}
           <Button
             variant="outline"
-            onClick={handlePrintPDF}
-            disabled={!funcionarioAtual}
+            onClick={handleBaixarPdfIndividual}
+            disabled={!funcionarioAtual || diasEspelho.length === 0}
             className="text-xs h-9 border-slate-200 text-slate-700 hover:bg-slate-50"
-            title="Imprimir folha de ponto do colaborador selecionado"
+            title="Baixar PDF da folha de ponto do colaborador selecionado"
           >
-            <Printer className="w-3.5 h-3.5 mr-1.5 text-slate-500" />
-            Imprimir Folha
+            <Download className="w-3.5 h-3.5 mr-1.5 text-[#7C3AED]" />
+            Baixar PDF
+          </Button>
+
+          {/* Baixar PDF Coletivo (1 clique, cada funcionário em nova página) */}
+          <Button
+            variant="outline"
+            onClick={handleBaixarPdfColetivo}
+            disabled={carregandoLote || funcionariosAtivos.length === 0}
+            className="text-xs h-9 border-[#D4AF37] text-[#8a6d12] hover:bg-amber-50"
+            title="Baixar PDF com as folhas de ponto de todos os funcionários com vínculo na competência"
+          >
+            {carregandoLote ? (
+              <>
+                <div className="w-3.5 h-3.5 border-2 border-[#D4AF37] border-t-transparent rounded-full animate-spin mr-1.5" />
+                Gerando PDF...
+              </>
+            ) : (
+              <>
+                <FileText className="w-3.5 h-3.5 mr-1.5 text-[#D4AF37]" />
+                PDF Coletivo
+              </>
+            )}
           </Button>
 
           {/* Imprimir Folhas do Mês (Todos os funcionários em lote para assinatura) */}

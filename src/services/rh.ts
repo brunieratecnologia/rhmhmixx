@@ -1447,13 +1447,24 @@ export const espelhoPontoService = {
     const prevDate = new Date(ano, mes - 1, 0).toISOString().split('T')[0]
     const nextDate = new Date(ano, mes, 2).toISOString().split('T')[0]
 
-    // 1. Buscar lista de funcionários elegíveis
-    const filterFunc = apenasAtivos ? 'situacao != "desligado"' : ''
-    const funcs = await pb.collection('funcionarios').getFullList<Funcionario>({
-      filter: filterFunc || undefined,
+    // 1. Buscar TODOS os funcionários e filtrar em memória por vínculo na competência:
+    //    tem folha neste mês quem foi admitido até o fim do mês e (se desligado) só saiu depois do início dele.
+    //    Assim competências históricas incluem desligados que ainda tinham vínculo naquele mês.
+    const todosFuncionarios = await pb.collection('funcionarios').getFullList<Funcionario>({
       expand: 'cargo,departamento,jornada_atual',
       sort: 'nome',
     })
+    const temVinculoNaCompetencia = (f: Funcionario) => {
+      const admissao = (f.data_admissao || '').slice(0, 10)
+      const desligamento = (f.data_desligamento || '').slice(0, 10)
+      if (admissao && admissao > endStr) return false
+      if (desligamento && desligamento < startStr) return false
+      return true
+    }
+    // O vínculo na competência é o critério dominante: um desligado depois do mês
+    // selecionado ainda tinha vínculo naquele mês e entra nas folhas em massa.
+    // "apenasAtivos" passa a excluir somente quem já estava desligado antes do mês.
+    const funcs = todosFuncionarios.filter(temVinculoNaCompetencia)
 
     if (funcs.length === 0) {
       return {

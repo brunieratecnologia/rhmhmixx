@@ -12,9 +12,11 @@ import {
 // reutilizadas para estimar o valor a pagar dos créditos vencidos (HE +50%)
 import { DIVISOR_CLT, ADICIONAL_HE } from '@/services/horasExtrasRelatorioService'
 import { formatBRDate, formatBRCurrency } from '@/lib/formatters'
+import { minutesToTimeString } from '@/lib/calculoHoras'
 import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/hooks/use-toast'
 import {
+  Banknote,
   Clock,
   ArrowUpRight,
   ArrowDownRight,
@@ -43,6 +45,10 @@ import {
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import {
+  RegistrarPagamentoDialog,
+  EstornarPagamentoDialog,
+} from '@/components/admin/BancoHorasPagamentoDialogs'
 import {
   Select,
   SelectContent,
@@ -117,6 +123,27 @@ export default function BancoHorasRelatorio() {
     }
     return mapa
   }, [funcionarioSelecionado])
+
+  // Item 8 — diálogos de registrar pagamento / estorno (só admin)
+  const [pagamentoDialogOpen, setPagamentoDialogOpen] = useState(false)
+  const [estornoDialogOpen, setEstornoDialogOpen] = useState(false)
+  const [pagamentoEstornoAlvo, setPagamentoEstornoAlvo] = useState<
+    (ExtratoItemBancoHoras & { bancoHorasId?: string }) | null
+  >(null)
+  const [processando, setProcessando] = useState(false)
+
+  const abrirRegistrarPagamento = () => {
+    if (!funcionarioSelecionado) return
+    if (funcionarioSelecionado.saldoTotalMinutos <= 0) {
+      toast({
+        title: 'Sem saldo disponível',
+        description: `${funcionarioSelecionado.nome} não possui saldo positivo para pagamento.`,
+        variant: 'destructive',
+      })
+      return
+    }
+    setPagamentoDialogOpen(true)
+  }
 
   // Valor-hora do colaborador selecionado (visível exclusivamente para admin)
   const valorHoraSelecionado = useMemo(() => {
@@ -900,6 +927,16 @@ export default function BancoHorasRelatorio() {
                 Filtrar lançamentos por período:
               </span>
               <div className="flex items-center gap-2">
+                {isAdmin && funcionarioSelecionado && (
+                  <Button
+                    size="sm"
+                    onClick={abrirRegistrarPagamento}
+                    className="h-7 text-xs bg-gradient-to-r from-[#D4AF37] via-[#E5C07B] to-[#AA820A] text-slate-950 font-bold hover:brightness-110"
+                  >
+                    <Banknote className="w-3.5 h-3.5 mr-1" />
+                    Registrar pagamento
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant={extratoFiltroCompetencia === 'mes_atual' ? 'default' : 'outline'}
@@ -951,6 +988,11 @@ export default function BancoHorasRelatorio() {
                       <th className="py-2.5 px-3">Descrição / Ocorrência</th>
                       <th className="py-2.5 px-3 text-right">Lançamento</th>
                       <th className="py-2.5 px-3 text-right">Saldo Corrente</th>
+                      {isAdmin && (
+                        <th className="py-2.5 px-3">
+                          <span className="sr-only">Ações</span>
+                        </th>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#D4AF37]/10">
@@ -983,23 +1025,24 @@ export default function BancoHorasRelatorio() {
                           </td>
                           <td className="py-2.5 px-3 text-slate-300">
                             <div>{item.descricao}</div>
-                            {isCredito && creditosAbertosPorId.get(item.id)?.vencido && (
-                              <div className="text-[10px] text-orange-300 font-bold mt-0.5 flex flex-wrap items-center gap-1">
-                                <AlertTriangle className="w-3 h-3 shrink-0" />
-                                <span>Vencido — a pagar HE +50%</span>
-                                {valorHoraSelecionado !== undefined && (
-                                  <span className="text-orange-200">
-                                    (
-                                    {formatBRCurrency(
-                                      (creditosAbertosPorId.get(item.id)!.minutosAbertos / 60) *
-                                        valorHoraSelecionado *
-                                        ADICIONAL_HE,
-                                    )}
-                                    )
-                                  </span>
-                                )}
-                              </div>
-                            )}
+                            {isCredito &&
+                              creditosAbertosPorId.get(item.bancoHorasId ?? item.id)?.vencido && (
+                                <div className="text-[10px] text-orange-300 font-bold mt-0.5 flex flex-wrap items-center gap-1">
+                                  <AlertTriangle className="w-3 h-3 shrink-0" />
+                                  <span>Vencido — a pagar HE +50%</span>
+                                  {valorHoraSelecionado !== undefined && (
+                                    <span className="text-orange-200">
+                                      (
+                                      {formatBRCurrency(
+                                        (creditosAbertosPorId.get(item.id)!.minutosAbertos / 60) *
+                                          valorHoraSelecionado *
+                                          ADICIONAL_HE,
+                                      )}
+                                      )
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             {item.atrasoOcorrencia && (
                               <div className="text-[10px] text-amber-400 mt-0.5 flex items-center gap-1">
                                 <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -1022,6 +1065,28 @@ export default function BancoHorasRelatorio() {
                           <td className="py-2.5 px-3 text-right font-mono font-extrabold text-amber-100 whitespace-nowrap">
                             {item.saldoAcumuladoFormatado}
                           </td>
+                          {isAdmin && (
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              {item.tipo === 'debito' &&
+                                item.tipoLancamento === 'pagamento_folha' &&
+                                !item.estornado &&
+                                item.bancoHorasId && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    disabled={processando}
+                                    onClick={() => {
+                                      setPagamentoEstornoAlvo(item)
+                                      setEstornoDialogOpen(true)
+                                    }}
+                                    className="h-6 px-2 text-[10px] text-orange-300 hover:bg-orange-950/50 hover:text-orange-200"
+                                  >
+                                    <Undo2 className="w-3 h-3 mr-1" />
+                                    Estornar
+                                  </Button>
+                                )}
+                            </td>
+                          )}
                         </tr>
                       )
                     })}
@@ -1048,6 +1113,30 @@ export default function BancoHorasRelatorio() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* Item 8 — Diálogos de pagamento/estorno (só admin) */}
+      {isAdmin && (
+        <>
+          <RegistrarPagamentoDialog
+            open={pagamentoDialogOpen}
+            onOpenChange={setPagamentoDialogOpen}
+            funcionario={funcionarioSelecionado}
+            mes={mes}
+            ano={ano}
+            onSuccess={carregarRelatorio}
+          />
+          <EstornarPagamentoDialog
+            open={estornoDialogOpen}
+            onOpenChange={setEstornoDialogOpen}
+            pagamento={pagamentoEstornoAlvo}
+            funcionarioNome={funcionarioSelecionado?.nome}
+            onSuccess={async () => {
+              await carregarRelatorio()
+              setPagamentoEstornoAlvo(null)
+            }}
+          />
+        </>
+      )}
     </div>
   )
 }

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T19:35:52.975Z",
+  "generatedAt": "2026-12-09T19:50:28.979Z",
   "collections": [
     {
       "name": "users",
@@ -1553,7 +1553,14 @@
           "type": "select",
           "required": true,
           "system": false,
-          "selectValues": ["credito", "debito", "ajuste_manual"]
+          "selectValues": [
+            "credito",
+            "debito",
+            "ajuste_manual",
+            "pagamento_folha",
+            "compensacao",
+            "estorno"
+          ]
         },
         {
           "name": "minutos",
@@ -1599,12 +1606,45 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "referencia_holerite",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "data_confirmacao_folha",
+          "type": "date",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "valor_pago",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "idempotencia",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "pagamento_estornado_id",
+          "type": "text",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": [
         "CREATE INDEX idx_banco_horas_func ON banco_horas (funcionario)",
         "CREATE INDEX idx_banco_horas_data ON banco_horas (data_referencia)",
-        "CREATE INDEX idx_banco_horas_comp ON banco_horas (competencia_ano, competencia_mes)"
+        "CREATE INDEX idx_banco_horas_comp ON banco_horas (competencia_ano, competencia_mes)",
+        "CREATE INDEX idx_banco_horas_func_tipo ON banco_horas (funcionario, tipo)",
+        "CREATE INDEX idx_banco_horas_idem ON banco_horas (idempotencia)",
+        "CREATE UNIQUE INDEX idx_banco_horas_pagamento_idem ON banco_horas (idempotencia) WHERE tipo = 'pagamento_folha'"
       ]
     },
     {

@@ -409,6 +409,41 @@ export const bancoHorasService = {
     })
   },
 
+  /** Item 8 — Confirma pagamento EFETIVO de banco de horas em folha (só admin no backend). */
+  async registrarPagamento(data: {
+    funcionario: string
+    minutos: number
+    data_confirmacao_folha: string // YYYY-MM-DD
+    referencia_holerite?: string
+    valor_pago?: number
+    motivo: string
+    idempotencia: string
+  }): Promise<{
+    success: boolean
+    message: string
+    duplicado?: boolean
+    saldo_restante_minutos?: number
+    registro?: { id: string; tipo: string; minutos: number }
+  }> {
+    return await pb.send('/backend/v1/rh/banco-horas/pagamento', {
+      method: 'POST',
+      body: data,
+    })
+  },
+
+  /** Item 8 — Estorno controlado de um pagamento confirmado (só admin no backend). */
+  async estornarPagamento(data: { pagamento_id: string; motivo: string }): Promise<{
+    success: boolean
+    message: string
+    duplicado?: boolean
+    registro?: { id: string; tipo: string; minutos: number }
+  }> {
+    return await pb.send('/backend/v1/rh/banco-horas/estornar', {
+      method: 'POST',
+      body: data,
+    })
+  },
+
   async getSaldoFuncionario(funcionarioId: string): Promise<{
     minutos: number
     horasFormatadas: string

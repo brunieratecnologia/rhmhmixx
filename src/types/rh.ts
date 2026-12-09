@@ -186,21 +186,35 @@ export interface FechamentoFolha {
   }
 }
 
+export type TipoMovimentacaoBancoHoras =
+  | 'credito'
+  | 'debito'
+  | 'ajuste_manual'
+  | 'pagamento_folha'
+  | 'compensacao'
+  | 'estorno'
+
 export interface BancoHorasLancamento {
   id: string
   funcionario: string
   data_referencia: string
-  tipo: 'credito' | 'debito' | 'ajuste_manual'
+  tipo: TipoMovimentacaoBancoHoras
   minutos: number
   motivo: string
   usuario_responsavel?: string
   competencia_ano?: number
   competencia_mes?: number
+  referencia_holerite?: string
+  data_confirmacao_folha?: string
+  valor_pago?: number
+  idempotencia?: string
+  pagamento_estornado_id?: string
   created: string
   updated: string
   expand?: {
     funcionario?: Funcionario
     usuario_responsavel?: User
+    pagamento_estornado?: BancoHorasLancamento
   }
 }
 

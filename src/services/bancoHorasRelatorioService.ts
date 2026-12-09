@@ -23,6 +23,11 @@ export interface ExtratoItemBancoHoras {
   id: string
   data: string // YYYY-MM-DD
   tipo: 'credito' | 'debito'
+  /** Id do registro em banco_horas quando origem = ajuste_admin (permite estorno) */
+  bancoHorasId?: string
+  /** Tipo real do lançamento persistido (pagamento_folha, compensacao, estorno...) */
+  tipoLancamento?: string
+  estornado?: boolean
   minutos: number
   horasFormatadas: string
   origem:
@@ -609,19 +614,31 @@ export function construirExtratoFuncionario(params: {
     }
   }
 
-  // 2. Lançamentos persistidos no PocketBase — tratamento EXPLÍCITO por tipo:
-  //    `credito` soma, `debito` subtrai (pagamento/baixa), `ajuste_manual` assume o
-  //    sinal do próprio valor (minutos negativos = baixa, positivos = crédito).
+  // 2. Lançamentos persistidos no PocketBase — tratamento EXPLÍCITO por tipo de
+  //    movimentação (NUNCA "tudo que não é débito é crédito"):
+  //    - credito                        → + (crédito do banco)
+  //    - ajuste_manual > 0              → + (crédito manual RH)
+  //    - estorno                        → + (devolve saldo de pagamento estornado)
+  //    - debito                         → − (baixa de horas)
+  //    - pagamento_folha                → − (confirmação de pagamento em folha)
+  //    - compensacao                    → − (compensação 1:1 acordada)
+  //    - ajuste_manual < 0              → − (baixa manual RH)
   for (const manual of lancamentosManuais) {
     const dataRefStr = manual.data_referencia ? manual.data_referencia.slice(0, 10) : ''
     const minutosAbs = Math.abs(manual.minutos)
     let tipo: 'credito' | 'debito'
-    if (manual.tipo === 'debito') {
-      tipo = 'debito'
-    } else if (manual.tipo === 'credito') {
+    if (manual.tipo === 'credito') {
       tipo = 'credito'
+    } else if (manual.tipo === 'estorno') {
+      tipo = 'credito'
+    } else if (manual.tipo === 'pagamento_folha') {
+      tipo = 'debito'
+    } else if (manual.tipo === 'compensacao') {
+      tipo = 'debito'
+    } else if (manual.tipo === 'debito') {
+      tipo = 'debito'
     } else {
-      // ajuste_manual
+      // ajuste_manual: assume o sinal do próprio valor
       tipo = manual.minutos < 0 ? 'debito' : 'credito'
     }
     const resp =
@@ -629,15 +646,44 @@ export function construirExtratoFuncionario(params: {
       manual.expand?.usuario_responsavel?.name ||
       'RH / Admin'
 
+    const ehEstornado = !!manual.pagamento_estornado_id
     const origemLabel =
-      manual.tipo === 'ajuste_manual'
-        ? 'Ajuste manual RH'
-        : manual.tipo === 'debito'
-          ? 'Pagamento / Baixa de horas'
-          : 'Crédito manual RH'
+      manual.tipo === 'pagamento_folha'
+        ? ehEstornado
+          ? 'Pagamento em folha (ESTORNADO)'
+          : 'Pagamento em folha'
+        : manual.tipo === 'compensacao'
+          ? 'Compensação 1:1'
+          : manual.tipo === 'estorno'
+            ? 'Estorno de pagamento'
+            : manual.tipo === 'ajuste_manual'
+              ? 'Ajuste manual RH'
+              : manual.tipo === 'debito'
+                ? 'Pagamento / Baixa de horas'
+                : 'Crédito manual RH'
+
+    let descricao = manual.motivo || 'Lançamento manual efetuado pelo administrador'
+    if (manual.tipo === 'pagamento_folha' && manual.referencia_holerite) {
+      descricao += ` · Ref. holerite: ${manual.referencia_holerite}`
+    }
+    if (ehEstornado) {
+      descricao += ' · PAGAMENTO ESTORNADO (registro preservado)'
+    }
+    if (manual.tipo === 'pagamento_folha' && manual.valor_pago && manual.valor_pago > 0) {
+      descricao += ` · Valor pago R$ ${manual.valor_pago.toFixed(2).replace('.', ',')}`
+    }
+    if (manual.tipo === 'pagamento_folha' && manual.data_confirmacao_folha) {
+      const dt = manual.data_confirmacao_folha.slice(0, 10)
+      if (dt !== dataRefStr) {
+        descricao += ` · Confirmado em folha em ${dt.split('-').reverse().join('/')}`
+      }
+    }
 
     itens.push({
       id: manual.id,
+      bancoHorasId: manual.id,
+      tipoLancamento: manual.tipo,
+      estornado: ehEstornado,
       data: dataRefStr,
       tipo,
       minutos: minutosAbs,
@@ -647,7 +693,7 @@ export function construirExtratoFuncionario(params: {
           : `+${minutesToTimeString(minutosAbs)}`,
       origem: 'ajuste_admin',
       origemLabel,
-      descricao: manual.motivo || 'Lançamento manual efetuado pelo administrador',
+      descricao,
       responsavelNome: resp,
     })
   }

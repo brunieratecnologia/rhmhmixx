@@ -22,6 +22,7 @@ import {
   FileText,
   Clock,
   TrendingUp,
+  ClipboardCheck,
 } from 'lucide-react'
 import {
   DropdownMenu,
@@ -92,6 +93,7 @@ export default function AdminLayout() {
     { name: 'Dashboard', path: '/admin/dashboard', icon: LayoutDashboard },
     { name: 'Funcionários', path: '/admin/funcionarios', icon: Users },
     { name: 'Espelho de Ponto', path: '/admin/espelho-ponto', icon: FileCheck2 },
+    { name: 'Conferência de Ponto', path: '/admin/conferencia-ponto', icon: ClipboardCheck },
     { name: 'Banco de Horas', path: '/admin/banco-horas', icon: Clock },
     { name: 'Horas Extras', path: '/admin/horas-extras', icon: TrendingUp },
     { name: 'Férias', path: '/admin/ferias', icon: Palmtree },
@@ -111,6 +113,7 @@ export default function AdminLayout() {
     if (p.startsWith('/admin/funcionarios/') && p !== '/admin/funcionarios')
       return 'Ficha do Funcionário'
     if (p.startsWith('/admin/espelho-ponto')) return 'Espelho de Ponto'
+    if (p.startsWith('/admin/conferencia-ponto')) return 'Conferência de Ponto'
     if (p.startsWith('/admin/banco-horas')) return 'Relatório de Banco de Horas'
     if (p.startsWith('/admin/horas-extras')) return 'Relatório de Horas Extras'
     if (p.startsWith('/admin/documentos')) return 'Central de Documentos'

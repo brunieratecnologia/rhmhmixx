@@ -25,6 +25,7 @@ import Cargos from '@/pages/admin/Cargos'
 import Configuracoes from '@/pages/admin/Configuracoes'
 import TerminalPonto from '@/pages/terminal/TerminalPonto'
 import EspelhoPonto from '@/pages/admin/EspelhoPonto'
+import ConferenciaPonto from '@/pages/admin/ConferenciaPonto'
 import BancoHorasRelatorio from '@/pages/admin/BancoHorasRelatorio'
 import HorasExtrasRelatorio from '@/pages/admin/HorasExtrasRelatorio'
 import Ferias from '@/pages/admin/Ferias'
@@ -78,6 +79,7 @@ export default function App() {
               <Route path="funcionarios/:id" element={<FuncionarioFicha />} />
               <Route path="funcionarios/:id/editar" element={<FuncionarioForm />} />
               <Route path="espelho-ponto" element={<EspelhoPonto />} />
+              <Route path="conferencia-ponto" element={<ConferenciaPonto />} />
               <Route path="banco-horas" element={<BancoHorasRelatorio />} />
               <Route path="horas-extras" element={<HorasExtrasRelatorio />} />
               <Route path="documentos" element={<DocumentosPage />} />

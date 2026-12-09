@@ -418,6 +418,8 @@ export const bancoHorasService = {
     valor_pago?: number
     motivo: string
     idempotencia: string
+    /** Hotfix 03 — último dia da competência quitada (AAAA-MM-DD); créditos posteriores não são baixados. */
+    competencia_ate?: string
   }): Promise<{
     success: boolean
     message: string

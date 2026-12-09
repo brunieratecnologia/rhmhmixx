@@ -100,6 +100,8 @@ export default function FuncionarioForm() {
   const [jornadaId, setJornadaId] = useState('')
   const [situacao, setSituacao] = useState<string>('ativo')
   const [dataDesligamento, setDataDesligamento] = useState('')
+  // Regime de tratamento das horas excedentes (somente admin escolhe; padrão exibido: acumulativo)
+  const [regimeHoras, setRegimeHoras] = useState<string>('banco_horas_acumulativo')
 
   // Form Fields - Salário e Contrato (Apenas Admin)
   const [salarioContratual, setSalarioContratual] = useState<number | ''>('')
@@ -146,6 +148,12 @@ export default function FuncionarioForm() {
           setJornadaId(func.jornada_atual || '')
           setSituacao(func.situacao || 'ativo')
           setDataDesligamento(toDateInputValue(func.data_desligamento))
+          setRegimeHoras(
+            String(
+              (func as unknown as Record<string, unknown>).regime_horas_excedentes ||
+                'banco_horas_acumulativo',
+            ),
+          )
 
           // Salário e contrato
           const sal = func.salario_contratual !== undefined ? Number(func.salario_contratual) : 0
@@ -324,6 +332,9 @@ export default function FuncionarioForm() {
       formData.append('tipo_vinculo', tipoVinculo)
       formData.append('jornada_atual', jornadaId)
       formData.append('situacao', situacao)
+      if (isAdmin) {
+        formData.append('regime_horas_excedentes', regimeHoras)
+      }
       const dataDesligNorm = toDateInputValue(dataDesligamento)
       if (situacao === 'desligado' && dataDesligNorm) {
         formData.append('data_desligamento', dataDesligNorm)
@@ -1046,6 +1057,26 @@ export default function FuncionarioForm() {
                   </Select>
                 </div>
               </div>
+
+              {/* Regime de horas excedentes (somente admin) */}
+              {isAdmin && (
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-semibold text-slate-700">
+                    Regime de tratamento das horas excedentes
+                  </Label>
+                  <Select value={regimeHoras} onValueChange={(val) => setRegimeHoras(val)}>
+                    <SelectTrigger className="h-10 text-xs sm:text-sm border-slate-200 max-w-md">
+                      <SelectValue placeholder="Selecione o regime" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="banco_horas_acumulativo">
+                        Banco de horas acumulativo
+                      </SelectItem>
+                      <SelectItem value="pagamento_mensal">Pagamento mensal de horas</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
 
               {/* Data de Desligamento (conditional) */}
               {situacao === 'desligado' && (

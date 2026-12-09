@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useCallback } from 'react'
+import { flushSync } from 'react-dom'
 import { useSearchParams, Link } from 'react-router-dom'
 import { useAuth } from '@/contexts/AuthContext'
 import { Badge } from '@/components/ui/badge'
@@ -350,11 +351,20 @@ export default function EspelhoPonto() {
   // Exportar / Imprimir PDF Individual (do funcionário selecionado)
   const handlePrintPDF = () => {
     setModoImpressaoLote(false)
-    // Garantir que a renderização saia do modo lote antes de chamar window.print()
-    setTimeout(() => {
-      window.print()
-    }, 50)
+    // Renderização SÍNCRONA da folha do mês/ano selecionados antes de window.print():
+    // garante que o DOM já contém o espelho da competência escolhida no instante da impressão
+    flushSync(() => {
+      // força re-render síncrono com o estado já atualizado (sem modo lote)
+    })
+    window.print()
   }
+
+  /** Aciona o diálogo de impressão imediatamente após o DOM montar as folhas em lote. */
+  const dispararImpressaoLote = useCallback(() => {
+    // window.print() é síncrono: o evento 'afterprint' (registrado no mount) sai do modo lote
+    window.print()
+    setCarregandoLote(false)
+  }, [])
 
   // Imprimir Folhas do Mês em Lote (Todos os funcionários ativos da competência)
   const handleImprimirFolhasMesLote = async () => {

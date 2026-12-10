@@ -14,6 +14,7 @@ import { DIVISOR_CLT, ADICIONAL_HE } from '@/services/horasExtrasRelatorioServic
 import { formatBRDate, formatBRCurrency } from '@/lib/formatters'
 import { minutesToTimeString } from '@/lib/calculoHoras'
 import { useAuth } from '@/contexts/AuthContext'
+import { ApuracaoBancoHorasDialog } from '@/components/admin/ApuracaoBancoHorasDialog'
 import { useToast } from '@/hooks/use-toast'
 import {
   Banknote,
@@ -126,6 +127,10 @@ export default function BancoHorasRelatorio() {
     }
     return mapa
   }, [funcionarioSelecionado])
+
+  // HOTFIX 07B — diálogo de apuração do Banco de Horas (autorizado: admin e rh)
+  const [apuracaoOpen, setApuracaoOpen] = useState(false)
+  const podeApurar = user?.role === 'admin' || user?.role === 'rh'
 
   // Item 8 — diálogos de registrar pagamento / estorno (só admin)
   const [pagamentoDialogOpen, setPagamentoDialogOpen] = useState(false)
@@ -456,8 +461,32 @@ export default function BancoHorasRelatorio() {
             <Download className="w-3.5 h-3.5 mr-1.5" />
             Exportar CSV
           </Button>
+
+          {/* HOTFIX 07B — Apuração persistida do Banco de Horas (admin/rh) */}
+          {podeApurar && (
+            <Button
+              size="sm"
+              onClick={() => setApuracaoOpen(true)}
+              disabled={loading}
+              className="h-10 text-xs font-bold border border-[#7C3AED]/60 bg-[#7C3AED]/25 text-amber-100 hover:bg-[#7C3AED]/40"
+              title="Calcular e gravar os créditos e débitos oficiais da competência"
+            >
+              <Clock className="w-3.5 h-3.5 mr-1.5" />
+              Apurar Banco de Horas
+            </Button>
+          )}
         </div>
       </div>
+
+      {podeApurar && (
+        <ApuracaoBancoHorasDialog
+          open={apuracaoOpen}
+          onOpenChange={setApuracaoOpen}
+          mes={mes}
+          ano={ano}
+          onGravado={carregarRelatorio}
+        />
+      )}
 
       {/* 2. Cards de Resumo Corporativo no Topo */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

@@ -15,6 +15,7 @@ import {
   getHorarioDiaJornada,
   minutesToHoursText,
   getSPDateFromUtc,
+  getSPTimeFromUtc,
 } from '@/lib/calculoHoras'
 import { espelhoPontoService, feriadosService, fechamentoFolhaService } from '@/services/rh'
 
@@ -137,7 +138,13 @@ function registrosValidosDoDia(
   )
   return (registros || [])
     .filter((r) => r.data_utc === data && !anulados.has(r.id))
-    .map((r) => ({ id: r.id, hora: (r.hora_utc || r.timestamp_utc || '').slice(0, 5) }))
+    .map((r) => ({
+      id: r.id,
+      // timestamp_utc é gravado em UTC pelo terminal: exibir/ordenar sempre em SP
+      hora: r.timestamp_utc
+        ? getSPTimeFromUtc(r.timestamp_utc)
+        : (r.hora_utc || r.timestamp_utc || '').slice(0, 5),
+    }))
     .filter((r) => /^\d{2}:\d{2}$/.test(r.hora))
 }
 

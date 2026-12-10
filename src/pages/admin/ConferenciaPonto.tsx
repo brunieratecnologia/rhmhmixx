@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
 import { useToast } from '@/hooks/use-toast'
 import { formatBRDate } from '@/lib/formatters'
@@ -41,7 +41,10 @@ import {
   Lock,
   LockOpen,
   RefreshCw,
+  Search,
   ShieldAlert,
+  User,
+  Users,
 } from 'lucide-react'
 import {
   carregarConferencia,
@@ -98,6 +101,33 @@ function TipoBadge({ tipo }: { tipo: InconsistenciaItem['tipo'] }) {
     <Badge variant="outline" className={`${cls} whitespace-nowrap`}>
       {TIPO_LABEL[tipo]}
     </Badge>
+  )
+}
+
+/** Indicador compacto (visão geral ou individual). */
+function Indicador({
+  titulo,
+  valor,
+  icone,
+  destaque,
+}: {
+  titulo: string
+  valor: number
+  icone: React.ReactNode
+  destaque?: string
+}) {
+  return (
+    <div
+      className={`rounded-md border px-3 py-2 min-w-[120px] ${
+        destaque || 'border-[#D4AF37]/20 bg-[#070B11]'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 text-[11px] text-amber-100/60 whitespace-nowrap">
+        {icone}
+        {titulo}
+      </div>
+      <div className="text-xl font-bold text-amber-50 leading-tight">{valor}</div>
+    </div>
   )
 }
 
@@ -186,10 +216,7 @@ function DialogPrevia({
                   </TableCell>
                   <TableCell className="text-amber-50">{TIPO_BATIDA_LABEL[r.tipo]}</TableCell>
                   <TableCell className="text-amber-50 font-mono">{r.hora}</TableCell>
-                  <TableCell
-                    className="text-amber-100/80 max-w-[220px] truncate"
-                    title={r.justificativa}
-                  >
+                  <TableCell className="text-amber-100/80 break-words min-w-[160px]">
                     {r.justificativa}
                   </TableCell>
                 </TableRow>
@@ -228,14 +255,26 @@ export function ConferenciaPonto() {
   const [processando, setProcessando] = useState(false)
   const [itens, setItens] = useState<InconsistenciaItem[]>([])
   const [fechamento, setFechamento] = useState<import('@/types/rh').FechamentoFolha | null>(null)
-  const [totalFuncionarios, setTotalFuncionarios] = useState(0)
+  const [funcionarios, setFuncionarios] = useState<import('@/types/rh').Funcionario[]>([])
+
+  // Funcionário selecionado individualmente ('' = visão geral da competência)
+  const [funcionarioSelecionado, setFuncionarioSelecionado] = useState('')
+  const [buscaFuncionario, setBuscaFuncionario] = useState('')
+  const [listaAberta, setListaAberta] = useState(false)
+  const containerFuncRef = useRef<HTMLDivElement>(null)
 
   // Estado editável por item (horário corrigido, justificativa, incluir no lote)
   const [edicoes, setEdicoes] = useState<Record<string, ItemEditavel>>({})
 
+  // Itens conferidos nesta sessão (sobrevive à recarga da competência até trocá-la)
+  const [conferidasSessao, setConferidasSessao] = useState<Set<string>>(new Set())
+
   // Filtros de visualização
   const [busca, setBusca] = useState('')
   const [filtroTipo, setFiltroTipo] = useState<'todos' | InconsistenciaItem['tipo']>('todos')
+
+  // Painel de detalhes expandido (descrição, sugestão e justificativa fora da tabela)
+  const [detalheAberto, setDetalheAberto] = useState<string | null>(null)
 
   // Prévia de gravação (individual ou lote)
   const [previa, setPrevia] = useState<{
@@ -253,7 +292,7 @@ export function ConferenciaPonto() {
       const res = await carregarConferencia(ano, mes)
       setItens(res.itens)
       setFechamento(res.fechamento)
-      setTotalFuncionarios(res.funcionarios.length)
+      setFuncionarios(res.funcionarios)
       const ed: Record<string, ItemEditavel> = {}
       for (const it of res.itens) {
         ed[it.id] = {
@@ -271,6 +310,7 @@ export function ConferenciaPonto() {
       })
       setItens([])
       setFechamento(null)
+      setFuncionarios([])
     } finally {
       setLoading(false)
     }
@@ -280,8 +320,77 @@ export function ConferenciaPonto() {
     carregar()
   }, [carregar])
 
+  // Fecha a lista pesquisável ao clicar fora dela
+  useEffect(() => {
+    if (!listaAberta) return
+    const fora = (e: MouseEvent) => {
+      if (containerFuncRef.current && !containerFuncRef.current.contains(e.target as Node)) {
+        setListaAberta(false)
+      }
+    }
+    document.addEventListener('mousedown', fora)
+    return () => document.removeEventListener('mousedown', fora)
+  }, [listaAberta])
+
+  /** Funcionários com vínculo na competência, ordenados por nome (inclui sem inconsistências). */
+  const funcionariosOrdenados = useMemo(
+    () => [...funcionarios].sort((a, b) => a.nome.localeCompare(b.nome)),
+    [funcionarios],
+  )
+
+  /** Inconsistências pendentes (ainda sem tratamento) por funcionário. */
+  const pendentesPorFuncionario = useMemo(() => {
+    const mapa = new Map<string, number>()
+    for (const it of itens) {
+      mapa.set(it.funcionarioId, (mapa.get(it.funcionarioId) || 0) + 1)
+    }
+    return mapa
+  }, [itens])
+
+  /** Lista pesquisável por nome ou matrícula, com contagem de pendências. */
+  const funcionariosFiltrados = useMemo(() => {
+    const t = buscaFuncionario.trim().toLowerCase()
+    if (!t) return funcionariosOrdenados
+    return funcionariosOrdenados.filter(
+      (f) => f.nome.toLowerCase().includes(t) || f.matricula.toLowerCase().includes(t),
+    )
+  }, [funcionariosOrdenados, buscaFuncionario])
+
+  const funcionarioAtual = useMemo(
+    () => funcionarios.find((f) => f.id === funcionarioSelecionado) || null,
+    [funcionarios, funcionarioSelecionado],
+  )
+
+  /** Troca de funcionário/competência limpa as seleções de lote e o painel de detalhes. */
+  const limparSelecoes = useCallback(() => {
+    setEdicoes((prev) => {
+      const next: Record<string, ItemEditavel> = {}
+      for (const [id, ed] of Object.entries(prev)) {
+        next[id] = { ...ed, incluir: false }
+      }
+      return next
+    })
+    setDetalheAberto(null)
+  }, [])
+
+  const selecionarFuncionario = (id: string) => {
+    setFuncionarioSelecionado(id)
+    setBuscaFuncionario('')
+    setListaAberta(false)
+    limparSelecoes()
+    setBusca('')
+  }
+
+  const voltarVisaoGeral = () => {
+    setFuncionarioSelecionado('')
+    setBuscaFuncionario('')
+    limparSelecoes()
+    setDetalheAberto(null)
+  }
+
   const itensFiltrados = useMemo(() => {
     return itens.filter((it) => {
+      if (funcionarioSelecionado && it.funcionarioId !== funcionarioSelecionado) return false
       if (filtroTipo !== 'todos' && it.tipo !== filtroTipo) return false
       const t = busca.trim().toLowerCase()
       if (!t) return true
@@ -291,17 +400,17 @@ export function ConferenciaPonto() {
         formatBRDate(it.data).includes(t)
       )
     })
-  }, [itens, busca, filtroTipo])
+  }, [itens, funcionarioSelecionado, filtroTipo, busca])
 
   const selecionados = useMemo(
     () => itensFiltrados.filter((it) => edicoes[it.id]?.incluir),
     [itensFiltrados, edicoes],
   )
 
-  const totalSelecionados = useMemo(
-    () => itensFiltrados.filter((it) => edicoes[it.id]?.incluir).length,
-    [itensFiltrados, edicoes],
-  )
+  const totalSelecionados = selecionados.length
+
+  const todosVisiveisSelecionados =
+    itensFiltrados.length > 0 && itensFiltrados.every((it) => edicoes[it.id]?.incluir)
 
   const marcarTodos = (incluir: boolean) => {
     setEdicoes((prev) => {
@@ -358,7 +467,11 @@ export function ConferenciaPonto() {
    * Grava cada operação via fechamentoFolhaService.ajustarPonto — a ÚNICA via de
    * escrita (tratamentos_ponto; originais imutáveis; log de auditoria no servidor).
    */
-  const gravarOperacoes = async (registros: RegistroPrevio[], done: () => void) => {
+  const gravarOperacoes = async (
+    registros: RegistroPrevio[],
+    qtdItensConferidos: number,
+    done: () => void,
+  ) => {
     setProcessando(true)
     let ok = 0
     let falhas = 0
@@ -431,6 +544,15 @@ export function ConferenciaPonto() {
     await carregar()
   }
 
+  /** Marca itens como conferidos nesta sessão (indicador "Conferidas"). */
+  const registrarConferidas = (ids: string[]) => {
+    setConferidasSessao((prev) => {
+      const next = new Set(prev)
+      for (const id of ids) next.add(id)
+      return next
+    })
+  }
+
   // Aprovação individual: prévia exata do item antes de gravar
   const abrirPreviaIndividual = (it: InconsistenciaItem) => {
     const ed = edicoes[it.id]
@@ -456,11 +578,15 @@ export function ConferenciaPonto() {
       open: true,
       titulo: `Prévia do ajuste — ${it.funcionarioNome}, ${formatBRDate(it.data)}`,
       registros,
-      acao: () => gravarOperacoes(registros, () => marcarItem(it.id, false)),
+      acao: () =>
+        gravarOperacoes(registros, 1, () => {
+          marcarItem(it.id, false)
+          registrarConferidas([it.id])
+        }),
     })
   }
 
-  // Aprovação em lote: prévia com TODOS os registros marcados
+  // Aprovação em lote: prévia com TODOS os registros marcados (só do funcionário visível)
   const abrirPreviaLote = () => {
     if (selecionados.length === 0) {
       toast({
@@ -474,22 +600,23 @@ export function ConferenciaPonto() {
     if (semJustificativa.length > 0) {
       toast({
         title: 'Justificativa obrigatória',
-        description: `${semJustificativa.length} item(ns) sem justificativa (ex.: ${semJustificativa[0].funcionarioNome}, ${formatBRDate(semJustificativa[0].data)}).`,
+        description: `${semJustificativa.length} item(ns) sem justificativa (ex.: ${formatBRDate(semJustificativa[0].data)}).`,
         variant: 'destructive',
       })
       return
     }
-    const registros: (PropsPrevia['registros'][number] & { funcionarioId: string })[] = []
+    const registros: RegistroPrevio[] = []
     for (const it of selecionados) {
       registros.push(...montarRegistros(it, edicoes[it.id]))
     }
     const idsParaDesmarcar = selecionados.map((it) => it.id)
+    const escopo = funcionarioAtual ? `de ${funcionarioAtual.nome}` : 'da competência (visão geral)'
     setPrevia({
       open: true,
-      titulo: `Prévia da aprovação em lote — ${registros.length} registro(s)`,
+      titulo: `Prévia da aprovação em lote ${escopo} — ${registros.length} registro(s)`,
       registros,
       acao: () =>
-        gravarOperacoes(registros, () => {
+        gravarOperacoes(registros, selecionados.length, () => {
           setEdicoes((prev) => {
             const next = { ...prev }
             for (const id of idsParaDesmarcar) {
@@ -497,6 +624,7 @@ export function ConferenciaPonto() {
             }
             return next
           })
+          registrarConferidas(idsParaDesmarcar)
         }),
     })
   }
@@ -545,24 +673,47 @@ export function ConferenciaPonto() {
     }
     setMes(m)
     setAno(a)
+    setFuncionarioSelecionado('')
+    setBuscaFuncionario('')
+    limparSelecoes()
   }
 
+  // Navegação entre funcionários (anterior / próximo na ordem alfabética)
+  const indiceAtual = funcionariosOrdenados.findIndex((f) => f.id === funcionarioSelecionado)
+  const temAnterior = indiceAtual > 0
+  const temProximo = indiceAtual >= 0 && indiceAtual < funcionariosOrdenados.length - 1
+  const navegarFuncionario = (delta: number) => {
+    const alvo = funcionariosOrdenados[indiceAtual + delta]
+    if (alvo) selecionarFuncionario(alvo.id)
+  }
+
+  const pendentesGerais = itens.length
+  const conferidasGerais = conferidasSessao.size
+  const pendenciasRestantesGerais = Math.max(0, pendentesGerais - conferidasGerais)
+  const pendentesFuncionario = funcionarioSelecionado
+    ? pendentesPorFuncionario.get(funcionarioSelecionado) || 0
+    : 0
+  const pendentesFuncionarioVisiveis = funcionarioSelecionado
+    ? itensFiltrados.length
+    : pendentesFuncionario
+  const semPendenciasFuncionario = !!funcionarioAtual && pendentesFuncionarioVisiveis === 0
+
   return (
-    <div className="p-4 md:p-8 space-y-6">
+    <div className="p-3 md:p-6 lg:p-6 xl:p-8 space-y-4 w-full min-w-0">
       {/* Cabeçalho */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-[#D4AF37] flex items-center gap-2">
-            <ClipboardCheck className="h-6 w-6" />
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 min-w-0">
+        <div className="min-w-0">
+          <h1 className="text-xl md:text-2xl font-bold text-[#D4AF37] flex items-center gap-2">
+            <ClipboardCheck className="h-6 w-6 shrink-0" />
             Conferência de Ponto
           </h1>
-          <p className="text-sm text-amber-100/70 mt-1">
-            Inconsistências de marcação de todos os funcionários com vínculo na competência —{' '}
-            {totalFuncionarios} funcionário(s). Nada é alterado automaticamente: cada ajuste exige
-            conferência expressa, horário validado e justificativa.
+          <p className="text-sm text-amber-100/70 mt-0.5">
+            {funcionarioAtual
+              ? 'Conferência individual do funcionário selecionado. Nada é alterado automaticamente: cada ajuste exige conferência expressa, horário validado e justificativa.'
+              : 'Inconsistências de marcação de todos os funcionários com vínculo na competência. Nada é alterado automaticamente: cada ajuste exige conferência expressa, horário validado e justificativa.'}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {fechamento && (
             <Badge
               variant="outline"
@@ -596,13 +747,19 @@ export function ConferenciaPonto() {
         </div>
       </div>
 
-      {/* Seleção de competência + filtros */}
-      <div className="flex flex-col lg:flex-row lg:items-end gap-4">
-        <div className="flex items-end gap-2">
-          <div className="space-y-1.5">
+      {/* Seleção de competência + filtros + seletor de funcionário */}
+      <div className="flex flex-col xl:flex-row xl:items-end gap-3 min-w-0">
+        <div className="flex items-end gap-2 shrink-0">
+          <div className="space-y-1">
             <label className="text-xs text-amber-100/70">Mês</label>
-            <Select value={String(mes)} onValueChange={(v) => setMes(parseInt(v, 10))}>
-              <SelectTrigger className="w-36 bg-[#0F1520] border-[#D4AF37]/30 text-amber-50">
+            <Select
+              value={String(mes)}
+              onValueChange={(v) => {
+                setMes(parseInt(v, 10))
+                limparSelecoes()
+              }}
+            >
+              <SelectTrigger className="w-32 bg-[#0F1520] border-[#D4AF37]/30 text-amber-50">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-[#0F1520] border-[#D4AF37]/30">
@@ -614,7 +771,7 @@ export function ConferenciaPonto() {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <label htmlFor="conferencia-ano" className="text-xs text-amber-100/70">
               Ano
             </label>
@@ -624,8 +781,11 @@ export function ConferenciaPonto() {
               min={2020}
               max={2100}
               value={ano}
-              onChange={(e) => setAno(parseInt(e.target.value, 10) || ano)}
-              className="w-24 bg-[#0F1520] border-[#D4AF37]/30 text-amber-50"
+              onChange={(e) => {
+                setAno(parseInt(e.target.value, 10) || ano)
+                limparSelecoes()
+              }}
+              className="w-20 bg-[#0F1520] border-[#D4AF37]/30 text-amber-50"
             />
           </div>
           <Button
@@ -648,46 +808,255 @@ export function ConferenciaPonto() {
           </Button>
         </div>
 
-        <div className="flex-1 flex flex-col sm:flex-row gap-2 lg:justify-end">
-          <Input
-            placeholder="Buscar por funcionário, matrícula ou data (DD/MM/AAAA)…"
-            value={busca}
-            onChange={(e) => setBusca(e.target.value)}
-            className="sm:max-w-xs bg-[#0F1520] border-[#D4AF37]/30 text-amber-50"
-            aria-label="Buscar inconsistências"
-          />
-          <Select value={filtroTipo} onValueChange={(v) => setFiltroTipo(v as typeof filtroTipo)}>
-            <SelectTrigger className="sm:w-56 bg-[#0F1520] border-[#D4AF37]/30 text-amber-50">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="bg-[#0F1520] border-[#D4AF37]/30">
-              <SelectItem value="todos">Todos os tipos</SelectItem>
-              {Object.entries(TIPO_LABEL).map(([k, label]) => (
-                <SelectItem key={k} value={k}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+        {/* Seletor pesquisável de funcionário (nome ou matrícula) */}
+        <div className="flex-1 min-w-0 flex flex-col sm:flex-row gap-2 xl:justify-end">
+          <div className="relative w-full sm:max-w-sm" ref={containerFuncRef}>
+            <label
+              htmlFor="conferencia-funcionario"
+              className="text-xs text-amber-100/70 block mb-1"
+            >
+              Funcionário
+            </label>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setListaAberta((v) => !v)}
+                className="flex-1 min-w-0 h-9 px-3 rounded-md border border-[#D4AF37]/30 bg-[#0F1520] text-sm text-amber-50 flex items-center justify-between gap-2 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF37]/60"
+                aria-haspopup="listbox"
+                aria-expanded={listaAberta}
+              >
+                <span className="truncate">
+                  {funcionarioAtual
+                    ? `${funcionarioAtual.nome} — Mat. ${funcionarioAtual.matricula}`
+                    : 'Todos os funcionários'}
+                </span>
+                <Users className="h-4 w-4 shrink-0 text-amber-100/50" />
+              </button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => navegarFuncionario(-1)}
+                disabled={!temAnterior || loading}
+                className="border-[#D4AF37]/30 text-amber-100/80 whitespace-nowrap"
+                aria-label="Funcionário anterior"
+                title="Funcionário anterior"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => navegarFuncionario(1)}
+                disabled={!temProximo || loading}
+                className="border-[#D4AF37]/30 text-amber-100/80 whitespace-nowrap"
+                aria-label="Próximo funcionário"
+                title="Próximo funcionário"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </Button>
+            </div>
+            {listaAberta && (
+              <div className="absolute z-40 mt-1 left-0 right-0 max-w-full rounded-md border border-[#D4AF37]/40 bg-[#0F1520] shadow-xl">
+                <div className="flex items-center gap-2 px-3 py-2 border-b border-[#D4AF37]/20">
+                  <Search className="h-4 w-4 text-amber-100/50 shrink-0" />
+                  <Input
+                    autoFocus
+                    value={buscaFuncionario}
+                    onChange={(e) => setBuscaFuncionario(e.target.value)}
+                    placeholder="Pesquisar por nome ou matrícula…"
+                    className="h-7 border-0 bg-transparent text-sm text-amber-50 px-0 focus-visible:ring-0"
+                    aria-label="Pesquisar funcionário por nome ou matrícula"
+                  />
+                </div>
+                <ul
+                  role="listbox"
+                  className="max-h-72 overflow-y-auto p-1"
+                  aria-label="Funcionários da competência"
+                >
+                  <li>
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={!funcionarioSelecionado}
+                      onClick={() => selecionarFuncionario('')}
+                      className={`w-full text-left px-3 py-2 rounded text-sm flex items-center justify-between gap-2 ${
+                        !funcionarioSelecionado
+                          ? 'bg-[#D4AF37]/15 text-[#D4AF37]'
+                          : 'text-amber-50 hover:bg-[#1A2233]'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Users className="h-4 w-4 shrink-0" /> Todos os funcionários
+                      </span>
+                      <span className="text-xs text-amber-100/50">{pendentesGerais} pend.</span>
+                    </button>
+                  </li>
+                  {funcionariosFiltrados.map((f) => {
+                    const pend = pendentesPorFuncionario.get(f.id) || 0
+                    const sel = f.id === funcionarioSelecionado
+                    return (
+                      <li key={f.id}>
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={sel}
+                          onClick={() => selecionarFuncionario(f.id)}
+                          className={`w-full text-left px-3 py-2 rounded text-sm flex items-center justify-between gap-2 ${
+                            sel
+                              ? 'bg-[#D4AF37]/15 text-[#D4AF37]'
+                              : 'text-amber-50 hover:bg-[#1A2233]'
+                          }`}
+                        >
+                          <span className="truncate">
+                            {f.nome}{' '}
+                            <span className="text-xs text-amber-100/50">Mat. {f.matricula}</span>
+                          </span>
+                          <Badge
+                            variant="outline"
+                            className={
+                              pend > 0
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40 shrink-0'
+                                : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 shrink-0'
+                            }
+                          >
+                            {pend > 0 ? `${pend} pend.` : 'sem pendências'}
+                          </Badge>
+                        </button>
+                      </li>
+                    )
+                  })}
+                  {funcionariosFiltrados.length === 0 && (
+                    <li className="px-3 py-3 text-sm text-amber-100/50">
+                      Nenhum funcionário encontrado para a busca.
+                    </li>
+                  )}
+                </ul>
+              </div>
+            )}
+          </div>
+          <div className="w-full sm:w-48">
+            <label htmlFor="conferencia-tipo" className="text-xs text-amber-100/70 block mb-1">
+              Tipo de inconsistência
+            </label>
+            <Select value={filtroTipo} onValueChange={(v) => setFiltroTipo(v as typeof filtroTipo)}>
+              <SelectTrigger
+                id="conferencia-tipo"
+                className="w-full bg-[#0F1520] border-[#D4AF37]/30 text-amber-50"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="bg-[#0F1520] border-[#D4AF37]/30">
+                <SelectItem value="todos">Todos os tipos</SelectItem>
+                {Object.entries(TIPO_LABEL).map(([k, label]) => (
+                  <SelectItem key={k} value={k}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
         </div>
       </div>
 
-      {/* Resumo + ações de fechamento */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 rounded-lg border border-[#D4AF37]/20 bg-[#0F1520] p-4">
-        <div className="flex flex-wrap items-center gap-3 text-sm text-amber-100/80">
-          <span className="flex items-center gap-1.5">
-            <AlertTriangle className="h-4 w-4 text-amber-400" />
-            {itens.length} inconsistência(s) na competência
+      {/* Indicadores gerais + individuais */}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <span className="text-[11px] uppercase tracking-wide text-amber-100/50 w-full sm:w-auto">
+            Visão geral da competência ({MESES[mes - 1]}/{ano})
           </span>
-          <span className="flex items-center gap-1.5">
-            <CheckSquare className="h-4 w-4 text-[#D4AF37]" />
-            {totalSelecionados} selecionado(s)
-          </span>
+          <div className="flex flex-wrap gap-2">
+            <Indicador
+              titulo="Funcionários da competência"
+              valor={funcionarios.length}
+              icone={<Users className="h-3.5 w-3.5" />}
+            />
+            <Indicador
+              titulo="Inconsistências gerais"
+              valor={pendentesGerais}
+              icone={<AlertTriangle className="h-3.5 w-3.5 text-amber-400" />}
+            />
+            <Indicador
+              titulo="Conferidas (sessão)"
+              valor={conferidasGerais}
+              icone={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />}
+            />
+            <Indicador
+              titulo="Pendências gerais"
+              valor={pendenciasRestantesGerais}
+              icone={<CalendarDays className="h-3.5 w-3.5 text-red-400" />}
+            />
+          </div>
+        </div>
+        {funcionarioAtual && (
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="text-[11px] uppercase tracking-wide text-[#D4AF37]/70 w-full sm:w-auto">
+              Funcionário selecionado
+            </span>
+            <div className="flex flex-wrap gap-2">
+              <Indicador
+                titulo={`Pendências de ${funcionarioAtual.nome}`}
+                valor={pendentesFuncionario}
+                icone={<User className="h-3.5 w-3.5" />}
+                destaque="border-[#7C3AED]/40 bg-[#7C3AED]/10"
+              />
+              <Indicador
+                titulo="Pendências visíveis (filtro)"
+                valor={pendentesFuncionarioVisiveis}
+                icone={<ClipboardCheck className="h-3.5 w-3.5" />}
+                destaque="border-[#7C3AED]/40 bg-[#7C3AED]/10"
+              />
+              <Indicador
+                titulo="Selecionados p/ aprovação"
+                valor={totalSelecionados}
+                icone={<CheckSquare className="h-3.5 w-3.5" />}
+                destaque="border-[#7C3AED]/40 bg-[#7C3AED]/10"
+              />
+              <Indicador
+                titulo="Conferidas (sessão)"
+                valor={conferidasGerais}
+                icone={<CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />}
+                destaque="border-[#7C3AED]/40 bg-[#7C3AED]/10"
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Ações de lote + fechamento */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 rounded-lg border border-[#D4AF37]/20 bg-[#0F1520] p-3 min-w-0">
+        <div className="flex flex-wrap items-center gap-3 text-sm text-amber-100/80 min-w-0">
+          {funcionarioAtual ? (
+            <span className="flex items-center gap-1.5 min-w-0">
+              <User className="h-4 w-4 text-[#7C3AED]" />
+              <span className="font-medium text-amber-50 truncate">
+                {funcionarioAtual.nome} (Mat. {funcionarioAtual.matricula})
+              </span>
+              <span className="text-amber-100/50 text-xs">
+                — conferência individual · {itensFiltrados.length} registro(s) visível(is)
+              </span>
+            </span>
+          ) : (
+            <span className="flex items-center gap-1.5">
+              <Users className="h-4 w-4 text-[#D4AF37]" />
+              Visão geral de todos os funcionários · {itensFiltrados.length} registro(s)
+            </span>
+          )}
           <span className="text-amber-100/50 text-xs">
             Tolerância de divergência: {TOLERANCIA_DIVERGENCIA_MIN} min
           </span>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2 shrink-0">
+          {funcionarioAtual && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={voltarVisaoGeral}
+              className="border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10"
+            >
+              <Users className="h-4 w-4 mr-2" />
+              Voltar à visão geral
+            </Button>
+          )}
           {competenciaFechada && isAdmin && (
             <Button
               variant="outline"
@@ -730,169 +1099,290 @@ export function ConferenciaPonto() {
           <Loader2 className="h-6 w-6 mr-3 animate-spin" />
           Carregando conferência de {MESES[mes - 1]}/{ano}…
         </div>
+      ) : semPendenciasFuncionario ? (
+        /* Funcionário sem pendências (nenhuma na competência ou nenhuma sob os filtros atuais) */
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-8 text-center">
+          <CheckCircle2 className="h-10 w-10 mx-auto text-emerald-400 mb-3" />
+          <p className="text-emerald-300 font-medium">
+            {funcionarioAtual!.nome} não possui inconsistências pendentes em {MESES[mes - 1]}/{ano}
+            {pendentesFuncionario === 0 ? '' : ' com os filtros atuais'}.
+          </p>
+          <p className="text-sm text-amber-100/60 mt-1">
+            {pendentesFuncionario === 0
+              ? 'Todas as marcações estão conferidas. Use os botões de navegação para conferir o próximo funcionário.'
+              : `Existem ${pendentesFuncionario} pendência(s) para este funcionário fora do filtro atual.`}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setFiltroTipo('todos')
+                setBusca('')
+              }}
+              disabled={filtroTipo === 'todos' && !busca.trim()}
+              className="border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10"
+            >
+              Limpar filtros
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navegarFuncionario(1)}
+              disabled={!temProximo}
+              className="border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10"
+            >
+              Próximo funcionário
+              <ChevronRight className="h-4 w-4 ml-2" />
+            </Button>
+          </div>
+        </div>
       ) : itensFiltrados.length === 0 ? (
-        <div className="rounded-lg border border-[#D4AF37]/20 bg-[#0F1520] p-10 text-center">
+        <div className="rounded-lg border border-[#D4AF37]/20 bg-[#0F1520] p-8 text-center">
           <CalendarDays className="h-10 w-10 mx-auto text-[#D4AF37]/50 mb-3" />
           <p className="text-amber-100/80 font-medium">
             Nenhuma inconsistência encontrada em {MESES[mes - 1]}/{ano}
+            {funcionarioAtual ? ` para ${funcionarioAtual.nome}` : ''} com os filtros atuais.
           </p>
           <p className="text-sm text-amber-100/50 mt-1">
-            Todas as marcações dos funcionários com vínculo na competência estão conferidas.
+            Ajuste o filtro de tipo de inconsistência ou retorne à visão geral.
           </p>
         </div>
       ) : (
-        <div className="rounded-lg border border-[#D4AF37]/20 bg-[#0F1520] overflow-x-auto">
-          <Table>
-            <TableHeader>
-              <TableRow className="border-[#D4AF37]/20 hover:bg-transparent">
-                <TableHead className="w-10 text-amber-100/80">
-                  <Checkbox
-                    checked={
-                      itensFiltrados.length > 0 &&
-                      itensFiltrados.every((it) => edicoes[it.id]?.incluir)
-                    }
-                    onCheckedChange={(v) => marcarTodos(v === true)}
-                    aria-label="Selecionar todos os itens filtrados"
-                  />
-                </TableHead>
-                <TableHead className="text-amber-100/80">Funcionário</TableHead>
-                <TableHead className="text-amber-100/80">Data</TableHead>
-                <TableHead className="text-amber-100/80">Jornada prevista</TableHead>
-                <TableHead className="text-amber-100/80">Marcações originais</TableHead>
-                <TableHead className="text-amber-100/80">Inconsistência</TableHead>
-                <TableHead className="text-amber-100/80">Sugestão de ajuste</TableHead>
-                <TableHead className="text-amber-100/80">Horário corrigido</TableHead>
-                <TableHead className="text-amber-100/80 min-w-[220px]">Justificativa</TableHead>
-                <TableHead className="text-amber-100/80">Situação</TableHead>
-                <TableHead className="text-amber-100/80">Ação</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {itensFiltrados.map((it) => {
-                const ed = edicoes[it.id]
-                const temOpGravacao = it.operacoesSugeridas.some((o) => o.op !== 'manter')
-                return (
-                  <TableRow key={it.id} className="border-[#D4AF37]/10">
-                    <TableCell>
-                      <Checkbox
-                        checked={ed?.incluir || false}
-                        onCheckedChange={(v) => atualizarItem(it.id, { incluir: v === true })}
-                        aria-label={`Selecionar item de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
-                      />
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <div className="font-medium text-amber-50">{it.funcionarioNome}</div>
-                      <div className="text-xs text-amber-100/50">Mat. {it.matricula}</div>
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap text-amber-50">
-                      {formatBRDate(it.data)}
-                      <div className="text-xs text-amber-100/50">{it.diaSemanaLabel}</div>
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap text-amber-100/80 text-xs">
-                      {it.jornadaPrevistaTexto}
-                    </TableCell>
-                    <TableCell>
-                      {it.marcacoesOriginais.length === 0 ? (
-                        <span className="text-xs text-amber-100/40 italic">Nenhuma batida</span>
-                      ) : (
-                        <div className="flex flex-col gap-0.5">
-                          {it.marcacoesOriginais.map((m) => (
-                            <span
-                              key={m.id}
-                              className={`font-mono text-xs ${m.anulado ? 'line-through text-amber-100/35' : 'text-amber-50'}`}
-                              title={`origem: ${m.origem}${m.anulado ? ' · ANULADO' : ''}`}
-                            >
-                              {m.hora}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <TipoBadge tipo={it.tipo} />
-                      <p className="text-xs text-amber-100/70 mt-1 max-w-[240px]">{it.descricao}</p>
-                    </TableCell>
-                    <TableCell>
-                      <p className="text-xs text-amber-100/70 max-w-[240px]">{it.sugestao}</p>
-                    </TableCell>
-                    <TableCell>
-                      {temOpGravacao ? (
-                        <div className="flex flex-col gap-1">
-                          {it.operacoesSugeridas
-                            .filter((o) => o.op !== 'manter')
-                            .map((o, i) => (
-                              <div key={i} className="flex items-center gap-1.5">
-                                <span className="text-[10px] text-amber-100/50 w-14 whitespace-nowrap">
-                                  {TIPO_BATIDA_LABEL[o.tipo_marcacao]}
+        <div className="rounded-lg border border-[#D4AF37]/20 bg-[#0F1520] min-w-0">
+          {/* Cabeçalho do painel quando um funcionário está selecionado */}
+          {funcionarioAtual && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-[#D4AF37]/20">
+              <div className="min-w-0">
+                <p className="font-semibold text-amber-50 truncate">
+                  {funcionarioAtual.nome}{' '}
+                  <span className="text-xs font-normal text-amber-100/50">
+                    Mat. {funcionarioAtual.matricula}
+                  </span>
+                </p>
+                <p className="text-xs text-amber-100/50">
+                  Conferência individual · {MESES[mes - 1]}/{ano}
+                </p>
+              </div>
+              <Badge
+                variant="outline"
+                className="bg-[#7C3AED]/15 text-purple-300 border-[#7C3AED]/40 whitespace-nowrap"
+              >
+                Modo individual
+              </Badge>
+            </div>
+          )}
+          <div className="max-h-[60vh] overflow-y-auto overflow-x-hidden">
+            <Table>
+              <TableHeader className="sticky top-0 z-10 bg-[#0F1520]">
+                <TableRow className="border-[#D4AF37]/20 hover:bg-transparent">
+                  <TableHead className="w-10 pl-3 pr-0 text-amber-100/80">
+                    <Checkbox
+                      checked={todosVisiveisSelecionados}
+                      onCheckedChange={(v) => marcarTodos(v === true)}
+                      aria-label="Selecionar todos os itens filtrados"
+                    />
+                  </TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[92px]">Data</TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[130px]">
+                    Jornada prevista
+                  </TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[90px]">
+                    Marcações originais
+                  </TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[150px]">
+                    Tipo de inconsistência
+                  </TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[130px]">
+                    Horários sugeridos
+                  </TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[110px]">Situação</TableHead>
+                  <TableHead className="text-amber-100/80 min-w-[150px] pr-3">Ações</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {itensFiltrados.map((it) => {
+                  const ed = edicoes[it.id]
+                  const temOpGravacao = it.operacoesSugeridas.some((o) => o.op !== 'manter')
+                  const detalhe = detalheAberto === it.id
+                  return (
+                    <React.Fragment key={it.id}>
+                      <TableRow className="border-[#D4AF]/10 border-[#D4AF37]/10 align-top">
+                        <TableCell className="pl-3 pr-0">
+                          <Checkbox
+                            checked={ed?.incluir || false}
+                            onCheckedChange={(v) => atualizarItem(it.id, { incluir: v === true })}
+                            aria-label={`Selecionar item de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
+                          />
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-amber-50">
+                          {formatBRDate(it.data)}
+                          <div className="text-xs text-amber-100/50">{it.diaSemanaLabel}</div>
+                        </TableCell>
+                        <TableCell className="text-amber-100/80 text-xs whitespace-nowrap">
+                          {it.jornadaPrevistaTexto}
+                        </TableCell>
+                        <TableCell>
+                          {it.marcacoesOriginais.length === 0 ? (
+                            <span className="text-xs text-amber-100/40 italic">Nenhuma batida</span>
+                          ) : (
+                            <div className="flex flex-wrap gap-x-1.5">
+                              {it.marcacoesOriginais.map((m) => (
+                                <span
+                                  key={m.id}
+                                  className={`font-mono text-xs ${m.anulado ? 'line-through text-amber-100/35' : 'text-amber-50'}`}
+                                  title={`origem: ${m.origem}${m.anulado ? ' · ANULADO' : ''}`}
+                                >
+                                  {m.hora}
                                 </span>
+                              ))}
+                            </div>
+                          )}
+                        </TableCell>
+                        <TableCell className="min-w-0">
+                          <TipoBadge tipo={it.tipo} />
+                          <button
+                            type="button"
+                            onClick={() => setDetalheAberto(detalhe ? null : it.id)}
+                            className="block text-left text-xs text-amber-100/70 mt-1 underline decoration-dotted underline-offset-2 hover:text-[#D4AF37] break-words"
+                            aria-expanded={detalhe}
+                          >
+                            {detalhe ? 'Ocultar detalhes' : 'Ver detalhes'}
+                          </button>
+                        </TableCell>
+                        <TableCell>
+                          {temOpGravacao ? (
+                            <div className="flex flex-col gap-1">
+                              {it.operacoesSugeridas
+                                .filter((o) => o.op !== 'manter')
+                                .map((o, i) => (
+                                  <div key={i} className="flex items-center gap-1.5">
+                                    <span className="text-[10px] text-amber-100/50 w-14 shrink-0 whitespace-nowrap">
+                                      {TIPO_BATIDA_LABEL[o.tipo_marcacao]}
+                                    </span>
+                                    <Input
+                                      type="time"
+                                      value={ed?.horarios[i] || ''}
+                                      onChange={(e) => {
+                                        const novos = [...(ed?.horarios || [])]
+                                        novos[i] = e.target.value
+                                        atualizarItem(it.id, { horarios: novos })
+                                      }}
+                                      className="w-[92px] bg-[#070B11] border-[#D4AF37]/30 text-amber-50"
+                                      aria-label={`Horário corrigido (${TIPO_BATIDA_LABEL[o.tipo_marcacao]}) de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
+                                      disabled={competenciaFechada}
+                                    />
+                                  </div>
+                                ))}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-amber-100/40 italic">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          {ed?.incluir ? (
+                            <Badge
+                              variant="outline"
+                              className="bg-purple-500/15 text-purple-300 border-purple-500/40 whitespace-nowrap"
+                            >
+                              Selecionado p/ lote
+                            </Badge>
+                          ) : (
+                            <Badge
+                              variant="outline"
+                              className="bg-amber-500/10 text-amber-300 border-amber-500/30 whitespace-nowrap"
+                            >
+                              Pendente
+                            </Badge>
+                          )}
+                        </TableCell>
+                        <TableCell className="pr-3">
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => abrirPreviaIndividual(it)}
+                              disabled={
+                                processando ||
+                                competenciaFechada ||
+                                !ed?.justificativa.trim() ||
+                                (temOpGravacao && (ed?.horarios || []).some((h) => !h.trim()))
+                              }
+                              className="border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10 whitespace-nowrap"
+                            >
+                              <CheckCircle2 className="h-4 w-4 mr-1.5" />
+                              Aprovar
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setDetalheAberto(detalhe ? null : it.id)}
+                              className="text-amber-100/70 hover:text-[#D4AF37] hover:bg-[#D4AF37]/10 whitespace-nowrap"
+                              aria-expanded={detalhe}
+                            >
+                              {detalhe ? 'Fechar' : 'Detalhes'}
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                      {/* Linha expansível: descrição, sugestão e justificativa (campo longo) */}
+                      {detalhe && (
+                        <TableRow className="border-[#D4AF37]/10 bg-[#070B11] hover:bg-[#070B11]">
+                          <TableCell colSpan={8} className="px-6 py-3">
+                            <div className="grid gap-3 md:grid-cols-3">
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#D4AF37] uppercase tracking-wide">
+                                  Inconsistência
+                                </p>
+                                <p className="text-sm text-amber-100/80 break-words mt-1">
+                                  {it.descricao}
+                                </p>
+                                {!funcionarioSelecionado && (
+                                  <p className="text-xs text-amber-100/50 mt-1">
+                                    Funcionário: {it.funcionarioNome} (Mat. {it.matricula})
+                                  </p>
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#D4AF37] uppercase tracking-wide">
+                                  Sugestão
+                                </p>
+                                <p className="text-sm text-amber-100/80 break-words mt-1">
+                                  {it.sugestao}
+                                </p>
+                              </div>
+                              <div className="min-w-0">
+                                <label
+                                  htmlFor={`just-${it.id}`}
+                                  className="text-xs font-semibold text-[#D4AF37] uppercase tracking-wide"
+                                >
+                                  Justificativa da conferência
+                                </label>
                                 <Input
-                                  type="time"
-                                  value={ed?.horarios[i] || ''}
-                                  onChange={(e) => {
-                                    const novos = [...(ed?.horarios || [])]
-                                    novos[i] = e.target.value
-                                    atualizarItem(it.id, { horarios: novos })
-                                  }}
-                                  className="w-24 bg-[#070B11] border-[#D4AF37]/30 text-amber-50"
-                                  aria-label={`Horário corrigido (${TIPO_BATIDA_LABEL[o.tipo_marcacao]}) de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
+                                  id={`just-${it.id}`}
+                                  value={ed?.justificativa || ''}
+                                  onChange={(e) =>
+                                    atualizarItem(it.id, { justificativa: e.target.value })
+                                  }
+                                  placeholder="Justificativa obrigatória…"
+                                  className="mt-1 bg-[#0F1520] border-[#D4AF37]/30 text-amber-50"
                                   disabled={competenciaFechada}
                                 />
+                                <p className="text-[11px] text-amber-100/50 mt-1">
+                                  A justificativa acompanha o ajuste gravado (auditoria) e fica
+                                  visível no Espelho de Ponto.
+                                </p>
                               </div>
-                            ))}
-                        </div>
-                      ) : (
-                        <span className="text-xs text-amber-100/40 italic">—</span>
+                            </div>
+                          </TableCell>
+                        </TableRow>
                       )}
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        value={ed?.justificativa || ''}
-                        onChange={(e) => atualizarItem(it.id, { justificativa: e.target.value })}
-                        placeholder="Justificativa obrigatória…"
-                        className="min-w-[200px] bg-[#070B11] border-[#D4AF37]/30 text-amber-50"
-                        aria-label={`Justificativa de ${it.funcionarioNome} em ${formatBRDate(it.data)}`}
-                        disabled={competenciaFechada}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      {ed?.incluir ? (
-                        <Badge
-                          variant="outline"
-                          className="bg-purple-500/15 text-purple-300 border-purple-500/40 whitespace-nowrap"
-                        >
-                          Selecionado p/ lote
-                        </Badge>
-                      ) : (
-                        <Badge
-                          variant="outline"
-                          className="bg-amber-500/10 text-amber-300 border-amber-500/30 whitespace-nowrap"
-                        >
-                          Pendente de conferência
-                        </Badge>
-                      )}
-                    </TableCell>
-                    <TableCell>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => abrirPreviaIndividual(it)}
-                        disabled={
-                          processando ||
-                          competenciaFechada ||
-                          !ed?.justificativa.trim() ||
-                          (temOpGravacao && (ed?.horarios || []).some((h) => !h.trim()))
-                        }
-                        className="border-[#D4AF37]/40 text-[#D4AF37] hover:bg-[#D4AF37]/10 whitespace-nowrap"
-                      >
-                        <CheckCircle2 className="h-4 w-4 mr-1.5" />
-                        Aprovar
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
+                    </React.Fragment>
+                  )
+                })}
+              </TableBody>
+            </Table>
+          </div>
         </div>
       )}
 

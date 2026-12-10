@@ -19,6 +19,7 @@ import {
   minutesToHoursText,
   getSPTimeFromUtc,
 } from '@/lib/calculoHoras'
+import { resumirTotaisRodape } from '@/services/totaisRodapeEspelho'
 import { converterHoraUtcParaSP } from '@/lib/fusoHorario'
 import { executarTestesIntervaloAutomatico } from '@/lib/calculoHoras.test'
 import { formatBRDate } from '@/lib/formatters'
@@ -106,6 +107,13 @@ export default function EspelhoPonto() {
   const [diasEspelho, setDiasEspelho] = useState<DiaEspelhoCalculado[]>([])
   const [resumo, setResumo] = useState<ResumoEspelhoMensal | null>(null)
   const [loading, setLoading] = useState(false)
+
+  // Totais do rodapé da folha impressa: derivados dos dias já calculados pelo motor,
+  // garantindo rótulos e saldos consistentes (Saldo = Realizado − Previsto; crédito só com saldo positivo)
+  const totaisRodape = useMemo(
+    () => resumirTotaisRodape(diasEspelho, resumo),
+    [diasEspelho, resumo],
+  )
 
   // Estado para impressão em lote (Folhas do mês de todos os funcionários ativos)
   const [modoImpressaoLote, setModoImpressaoLote] = useState(false)
@@ -1517,14 +1525,12 @@ export default function EspelhoPonto() {
                   {resumo?.totalDiasNoMes || 0} dias
                 </p>
                 <p>
-                  Carga Prevista:{' '}
-                  <strong>{resumo ? minutesToHoursText(resumo.previstoTotalMinutos) : '0h'}</strong>
+                  Horas Previstas:{' '}
+                  <strong>{minutesToHoursText(totaisRodape.previstoMinutos)}</strong>
                 </p>
                 <p>
-                  Horas Trabalhadas:{' '}
-                  <strong>
-                    {resumo ? minutesToHoursText(resumo.realizadoTotalMinutos) : '0h'}
-                  </strong>
+                  Horas Realizadas:{' '}
+                  <strong>{minutesToHoursText(totaisRodape.realizadoMinutos)}</strong>
                 </p>
               </div>
               <div className="text-right">
@@ -1532,16 +1538,18 @@ export default function EspelhoPonto() {
                   Apuração de Banco de Horas
                 </p>
                 <p>
-                  Crédito do Mês (após saída / antecipações):{' '}
+                  Crédito do Mês:{' '}
                   <strong>
-                    +{resumo ? minutesToHoursText(resumo.totalBancoCreditoMinutos) : '0h'}
+                    {totaisRodape.creditoMesMinutos > 0
+                      ? `+${minutesToHoursText(totaisRodape.creditoMesMinutos)}`
+                      : '—'}
                   </strong>
                 </p>
                 <p>
                   Saldo Líquido da Competência:{' '}
                   <strong className="font-mono">
-                    {resumo && resumo.saldoTotalMinutos >= 0 ? '+' : ''}
-                    {resumo ? minutesToHoursText(resumo.saldoTotalMinutos) : '0h'}
+                    {totaisRodape.saldoLiquidoMinutos >= 0 ? '+' : ''}
+                    {minutesToHoursText(totaisRodape.saldoLiquidoMinutos)}
                   </strong>
                 </p>
                 <p className="text-[10px] text-slate-600">
@@ -1731,44 +1739,53 @@ export default function EspelhoPonto() {
 
                 {/* Resumo dos Totais e Saldo do Banco de Horas */}
                 <div className="border border-slate-300 rounded p-2 mb-3 text-[10px] bg-slate-50/50 avoid-break-inside">
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <span className="font-bold uppercase tracking-wider block text-[9px] text-slate-600 mb-0.5">
-                        Totais da Competência
-                      </span>
-                      <p>
-                        Dias Trabalhados: <strong>{res.totalDiasTrabalhados}</strong> /{' '}
-                        {res.totalDiasNoMes} dias
-                      </p>
-                      <p>
-                        Carga Prevista:{' '}
-                        <strong>{minutesToHoursText(res.previstoTotalMinutos)}</strong>
-                      </p>
-                      <p>
-                        Horas Trabalhadas:{' '}
-                        <strong>{minutesToHoursText(res.realizadoTotalMinutos)}</strong>
-                      </p>
-                    </div>
-                    <div className="text-right">
-                      <span className="font-bold uppercase tracking-wider block text-[9px] text-slate-600 mb-0.5">
-                        Apuração e Saldo do Banco de Horas
-                      </span>
-                      <p>
-                        Crédito do Mês (Pós-saída / Antecipações):{' '}
-                        <strong>+{minutesToHoursText(res.totalBancoCreditoMinutos)}</strong>
-                      </p>
-                      <p className="text-xs">
-                        Saldo Líquido do Mês (Faltantes / Sobras):{' '}
-                        <strong className="font-mono font-bold">
-                          {res.saldoTotalMinutos >= 0 ? '+' : ''}
-                          {minutesToHoursText(res.saldoTotalMinutos)}
-                        </strong>
-                      </p>
-                      <p className="text-[9px] text-slate-600">
-                        Ocorrências: {res.totalOcorrencias} ({res.totalAtrasos} atrasos)
-                      </p>
-                    </div>
-                  </div>
+                  {(() => {
+                    const tot = resumirTotaisRodape(dias, res)
+                    return (
+                      <div className="grid grid-cols-2 gap-4">
+                        <div>
+                          <span className="font-bold uppercase tracking-wider block text-[9px] text-slate-600 mb-0.5">
+                            Totais da Competência
+                          </span>
+                          <p>
+                            Dias Trabalhados: <strong>{res.totalDiasTrabalhados}</strong> /{' '}
+                            {res.totalDiasNoMes} dias
+                          </p>
+                          <p>
+                            Horas Previstas:{' '}
+                            <strong>{minutesToHoursText(tot.previstoMinutos)}</strong>
+                          </p>
+                          <p>
+                            Horas Realizadas:{' '}
+                            <strong>{minutesToHoursText(tot.realizadoMinutos)}</strong>
+                          </p>
+                        </div>
+                        <div className="text-right">
+                          <span className="font-bold uppercase tracking-wider block text-[9px] text-slate-600 mb-0.5">
+                            Apuração e Saldo do Banco de Horas
+                          </span>
+                          <p>
+                            Crédito do Mês:{' '}
+                            <strong>
+                              {tot.creditoMesMinutos > 0
+                                ? `+${minutesToHoursText(tot.creditoMesMinutos)}`
+                                : '—'}
+                            </strong>
+                          </p>
+                          <p className="text-xs">
+                            Saldo Líquido do Mês:{' '}
+                            <strong className="font-mono font-bold">
+                              {tot.saldoLiquidoMinutos >= 0 ? '+' : ''}
+                              {minutesToHoursText(tot.saldoLiquidoMinutos)}
+                            </strong>
+                          </p>
+                          <p className="text-[9px] text-slate-600">
+                            Ocorrências: {res.totalOcorrencias} ({res.totalAtrasos} atrasos)
+                          </p>
+                        </div>
+                      </div>
+                    )
+                  })()}
                 </div>
 
                 {/* Termo de Reconhecimento e Assinaturas */}

@@ -15,8 +15,9 @@ import type {
   ResumoEspelhoMensal,
   MarcacaoInterpreta,
 } from '@/lib/calculoHoras'
-import { minutesToSignedString } from '@/lib/calculoHoras'
+import { minutesToSignedString, minutesToTimeString } from '@/lib/calculoHoras'
 import pb from '@/lib/pocketbase/client'
+import { resumirTotaisRodape } from '@/services/totaisRodapeEspelho'
 
 const DOURADO_RGB = { r: 212, g: 175, b: 55 } // #D4AF37
 const ROXO_RGB = { r: 124, g: 58, b: 237 } // #7C3AED
@@ -315,8 +316,13 @@ function desenharTabelaDias(doc: jsPDF, folha: FolhaPdf, startY: number): number
 /** Totais da competência + saldo do Banco de Horas (+HH:MM/-HH:MM). */
 function desenharTotais(doc: jsPDF, folha: FolhaPdf, startY: number): number {
   const r = folha.resumo
-  const saldo = r.saldoTotalMinutos
-  const saldoBanco = (r.totalBancoCreditoMinutos || 0) - (r.totalBancoDebitoMinutos || 0)
+  // Totais recalculados a partir dos PRÓPRIOS dias renderizados na folha:
+  // garante Saldo do Mês = Total Realizado − Total Previsto (soma das diferenças diárias),
+  // em vez de depender dos agregados do resumo.
+  const t = resumirTotaisRodape(folha.dias, r)
+  const saldo = t.saldoLiquidoMinutos
+  // Saldo negativo não gera crédito: o campo só aparece com saldo positivo
+  const creditoMes = t.creditoMesMinutos
 
   autoTable(doc, {
     startY,
@@ -331,10 +337,12 @@ function desenharTotais(doc: jsPDF, folha: FolhaPdf, startY: number): number {
         `Ocorrências: ${r.totalOcorrencias}`,
       ],
       [
-        `Total previsto: ${minutesToSignedString(r.previstoTotalMinutos)}`,
-        `Total realizado: ${minutesToSignedString(r.realizadoTotalMinutos)}`,
-        `Saldo do mês: ${minutesToSignedString(saldo)}`,
-        `Banco de Horas: ${minutesToSignedString(saldoBanco)}`,
+        `Total previsto: ${minutesToSignedString(t.previstoMinutos)}`,
+        `Total realizado: ${minutesToSignedString(t.realizadoMinutos)}`,
+        `Saldo líquido: ${minutesToSignedString(saldo)}`,
+        creditoMes > 0
+          ? `Crédito do Mês: +${minutesToTimeString(creditoMes)}`
+          : 'Crédito do Mês: —',
       ],
     ],
     columnStyles: {

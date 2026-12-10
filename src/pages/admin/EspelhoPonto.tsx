@@ -19,6 +19,7 @@ import {
   minutesToHoursText,
   getSPTimeFromUtc,
 } from '@/lib/calculoHoras'
+import { converterHoraUtcParaSP } from '@/lib/fusoHorario'
 import { executarTestesIntervaloAutomatico } from '@/lib/calculoHoras.test'
 import { formatBRDate } from '@/lib/formatters'
 import { gerarPdfEspelhoFuncionario, gerarPdfEspelhoColetivo } from '@/services/pdfEspelhoPonto'
@@ -585,8 +586,8 @@ export default function EspelhoPonto() {
         const regAlvo = ajusteDia.marcacoesOriginais.find((r) => r.id === registroParaAnular)
         const horaAlvo = regAlvo
           ? regAlvo.timestamp_utc
-            ? regAlvo.timestamp_utc.slice(11, 16)
-            : regAlvo.hora_utc.slice(0, 5)
+            ? getSPTimeFromUtc(regAlvo.timestamp_utc)
+            : converterHoraUtcParaSP(regAlvo.hora_utc)
           : ajusteHora
 
         await fechamentoFolhaService.ajustarPonto({
@@ -1946,7 +1947,7 @@ export default function EspelhoPonto() {
                     setRegistroParaCorrigir(primeiraValida.id)
                     const h = primeiraValida.timestamp_utc
                       ? getSPTimeFromUtc(primeiraValida.timestamp_utc)
-                      : primeiraValida.hora_utc.slice(0, 5)
+                      : converterHoraUtcParaSP(primeiraValida.hora_utc)
                     setAjusteHora(h)
                   }
                 }
@@ -2017,7 +2018,7 @@ export default function EspelhoPonto() {
                         if (reg) {
                           const h = reg.timestamp_utc
                             ? getSPTimeFromUtc(reg.timestamp_utc)
-                            : reg.hora_utc.slice(0, 5)
+                            : converterHoraUtcParaSP(reg.hora_utc)
                           setAjusteHora(h)
                         }
                       }}
@@ -2035,7 +2036,7 @@ export default function EspelhoPonto() {
                                 second: '2-digit',
                                 hour12: false,
                               }).format(new Date(reg.timestamp_utc))
-                            : reg.hora_utc
+                            : converterHoraUtcParaSP(reg.hora_utc)
                           const jaAnulado = ajusteDia.todasMarcacoes.some(
                             (m) => m.id === reg.id && m.anulado,
                           )
@@ -2188,7 +2189,7 @@ export default function EspelhoPonto() {
                                 second: '2-digit',
                                 hour12: false,
                               }).format(new Date(reg.timestamp_utc))
-                            : reg.hora_utc
+                            : converterHoraUtcParaSP(reg.hora_utc)
                           const jaAnulado = ajusteDia.todasMarcacoes.some(
                             (m) => m.id === reg.id && m.anulado,
                           )

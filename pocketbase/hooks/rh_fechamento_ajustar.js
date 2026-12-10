@@ -125,7 +125,42 @@ routerAdd(
     const tratamentosCol = $app.findCollectionByNameOrId('tratamentos_ponto')
     const auditCol = $app.findCollectionByNameOrId('logs_auditoria')
 
-    // Obter dados do registro original se informado
+    // Converte um horário armazenado em UTC para o fuso de São Paulo (UTC-3 fixo desde 2019).
+    // O JSVM do PocketBase não possui Intl, portanto a conversão é aritmética.
+    // Somente-hora ("19:07:05" ou "19:07"): deslocamento fixo UTC-3 com virada de dia.
+    // ISO completo com data: parser UTC (acrescenta 'Z' se não houver fuso) e depois -3h.
+    const converterHoraUtcParaSP = (horaUtc) => {
+      const texto = (horaUtc || '').toString()
+      const bruto = texto.slice(0, 5)
+      const mHora = texto.match(/(\d{1,2}):(\d{2})/)
+      if (!mHora) return bruto
+      try {
+        if (texto.length > 8) {
+          // ISO completo (com data): garante parse UTC antes de descontar 3h
+          const temFuso = /[Zz]$/.test(texto) || /[+-]\d{2}:?\d{2}$/.test(texto)
+          let iso = texto.split(' ').join('T')
+          if (!temFuso) {
+            if (/^\d{4}-\d{2}-\d{2}T/.test(iso)) {
+              iso = iso + 'Z'
+            } else if (/^(\d{2}):(\d{2}):(\d{2})$/.test(iso)) {
+              iso = '1970-01-01T' + iso + 'Z'
+            } else {
+              return bruto
+            }
+          }
+          const ms = Date.parse(iso)
+          if (isNaN(ms)) return bruto
+          return new Date(ms - 3 * 3600 * 1000).toISOString().slice(11, 16)
+        }
+        // Somente hora armazenada em UTC: deslocamento fixo UTC-3
+        const total = (parseInt(mHora[1], 10) * 60 + parseInt(mHora[2], 10) - 180 + 1440) % 1440
+        return ('0' + Math.floor(total / 60)).slice(-2) + ':' + ('0' + (total % 60)).slice(-2)
+      } catch (_) {
+        return bruto
+      }
+    }
+
+    // Obter dados do registro original se informado (horário exibido em SP, não UTC)
     let regOriginal = null
     let horaOriginalFormatada = ''
     if (registroOriginalId) {
@@ -133,9 +168,9 @@ routerAdd(
         regOriginal = $app.findRecordById('registros_horario', registroOriginalId)
         const tsUtc = regOriginal.getString('timestamp_utc')
         if (tsUtc) {
-          horaOriginalFormatada = tsUtc.slice(11, 16)
+          horaOriginalFormatada = converterHoraUtcParaSP(tsUtc)
         } else {
-          horaOriginalFormatada = (regOriginal.getString('hora_utc') || '').slice(0, 5)
+          horaOriginalFormatada = converterHoraUtcParaSP(regOriginal.getString('hora_utc') || '')
         }
       } catch (_) {}
     }

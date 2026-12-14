@@ -555,3 +555,98 @@ describe('Saldo histórico acumulado — fonte lógica única e data de corte', 
     expect(resumo.saldoTotalFormatado).toBe('+15:30')
   })
 })
+
+// ============================================================================
+// HOTFIX 07C.1 — DATA OFICIAL DE INÍCIO DO BANCO DE HORAS (v0.0.72)
+// Caso real do Ailton (matrícula 002): ponto implantado em setembro/2026, mas o
+// controle oficial do banco só começou em 01/10/2026. Setembro inteiro e os
+// dias de outubro anteriores à data oficial são "sem controle" (sem débito
+// fictício de ausência, sem crédito), independentemente dos registros ali.
+// ============================================================================
+describe('Data oficial de início do Banco de Horas — corte da apuração', () => {
+  /** Ausência integral em um dia útil (geraria débito fictício se apurado). */
+  const ausenciaDiaUtil = (data: string) => ({
+    id: `aus-${data}`,
+    funcionario: 'f1',
+    categoria: 'falta',
+    situacao: 'nao_justificada',
+    data_inicio: `${data} 00:00:00.000Z`,
+    data_fim: `${data} 23:59:59.000Z`,
+    created: '',
+    updated: '',
+  })
+
+  const lancamento = (
+    id: string,
+    dataReferencia: string,
+    tipo: BancoHorasLancamento['tipo'],
+    minutos: number,
+  ): BancoHorasLancamento => ({
+    id,
+    funcionario: 'f1',
+    data_referencia: dataReferencia,
+    tipo,
+    minutos,
+    motivo: 'Apuração automática de ponto',
+    created: dataReferencia,
+    updated: '',
+  })
+
+  it('12. Dias de setembro/2026 (antes da data oficial 01/10/2026) não geram débito de ausência', async () => {
+    // Falta integral em 2026-09-14 (segunda-feira) — seria −9h se apurada
+    dados.ausencias.push(ausenciaDiaUtil('2026-09-14'))
+    // E também um débito de ausência em 2026-10-01 (dia APÓS a data oficial: conta)
+
+    const relatorio = await carregarDadosRelatorioBancoHoras(2026, 9)
+
+    const resumo = relatorio.funcionarios.find((f) => f.funcionario.id === 'f1')!
+    // Setembro inteiro é anterior à data oficial: nada é apurado
+    expect(resumo.saldoTotalMinutos).toBe(0)
+    expect(resumo.extrato.filter((i) => i.data.startsWith('2026-09'))).toHaveLength(0)
+  })
+
+  it('13. No mês de início, dias anteriores à data oficial são "sem controle" e dias a partir dela são apurados', async () => {
+    // 2026-10-05 (segunda): falta integral → −9h (dia APÓS 01/10: apurado)
+    dados.ausencias.push(ausenciaDiaUtil('2026-10-05'))
+
+    const relatorio = await carregarDadosRelatorioBancoHoras(2026, 10)
+
+    const resumo = relatorio.funcionarios.find((f) => f.funcionario.id === 'f1')!
+    // Só o dia 05 é apurado: −9h. Os dias 01–30... nada além dele.
+    expect(resumo.saldoTotalMinutos).toBe(-540)
+    const debitos = resumo.extrato.filter((i) => i.tipo === 'debito')
+    expect(debitos).toHaveLength(1)
+    expect(debitos[0].data).toBe('2026-10-05')
+    expect(debitos[0].minutos).toBe(540)
+  })
+
+  it('14. Débito fictício de ausência de setembro NÃO entra no extrato de novembro (caso Ailton)', async () => {
+    // Cenário do dono: ausências em setembro/2026 geravam −184h53 de saldo fictício
+    dados.ausencias.push(ausenciaDiaUtil('2026-09-14'))
+    dados.ausencias.push(ausenciaDiaUtil('2026-09-15'))
+    dados.ausencias.push(ausenciaDiaUtil('2026-09-16'))
+
+    const relatorio = await carregarDadosRelatorioBancoHoras(2026, 11)
+
+    const resumo = relatorio.funcionarios.find((f) => f.funcionario.id === 'f1')!
+    // Setembro é anterior ao corte: nenhum débito fictício no extrato
+    expect(resumo.extrato.filter((i) => i.data.startsWith('2026-09'))).toHaveLength(0)
+    expect(resumo.saldoAnteriorAcumuladoMinutos ?? 0).toBe(0)
+  })
+
+  it('15. Reapuração idempotente: a fonte lógica única descarta o lançamento automático persistido ANTES do corte', async () => {
+    // Lançamento automático persistido pelo hook em setembro (competência anterior
+    // ao corte) — a fonte lógica única descarta automáticos E o corte descarta a
+    // competência inteira, então o reaproveitamento não duplica nem revive o débito
+    dados.banco_horas.push({
+      ...lancamento('bh-auto-set', '2026-09-14 00:00:00.000Z', 'credito', 540),
+      motivo: 'Apuração automática de ponto (2026-09-14): débito por ausência.',
+    })
+
+    const relatorio = await carregarDadosRelatorioBancoHoras(2026, 10)
+
+    const resumo = relatorio.funcionarios.find((f) => f.funcionario.id === 'f1')!
+    expect(resumo.extrato.some((i) => i.id === 'bh-auto-set')).toBe(false)
+    expect(resumo.saldoTotalMinutos).toBe(0)
+  })
+})

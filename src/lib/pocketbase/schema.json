@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-10T19:38:52.612Z",
+  "generatedAt": "2026-12-14T12:56:52.278Z",
   "collections": [
     {
       "name": "users",
@@ -141,6 +141,12 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "data_inicio_banco_horas",
+          "type": "date",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": ["CREATE UNIQUE INDEX idx_empresa_cnpj ON empresa (cnpj) WHERE cnpj != ''"]

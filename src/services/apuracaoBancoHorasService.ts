@@ -5,6 +5,7 @@ import {
   getSPDateFromUtc,
   type DiaEspelhoCalculado,
 } from '@/lib/calculoHoras'
+import { getDataInicioBancoHoras, competenciaInicioBancoHoras } from './bancoHorasRelatorioService'
 
 /**
  * HOTFIX 07 — APURAÇÃO PERSISTIDA DO BANCO DE HORAS.
@@ -60,6 +61,12 @@ function hojeISOBrasil(): string {
 export function agregarPreviaDeDias(
   dias: DiaEspelhoCalculado[],
   hojeISO?: string,
+  /**
+   * HOTFIX 07C.1 — data oficial de início do Banco de Horas (AAAA-MM-DD).
+   * Dias ANTERIORES a ela são "sem controle": não geram débito de ausência nem
+   * crédito e não entram na prévia (nem como pendentes).
+   */
+  dataInicioISO?: string,
 ): Pick<
   PreviaApuracaoFuncionario,
   | 'previstoMinutos'
@@ -80,6 +87,8 @@ export function agregarPreviaDeDias(
   const diasParaGravar: DiaLancamentoApuracao[] = []
 
   for (const dia of dias) {
+    // HOTFIX 07C.1 — dia anterior à data oficial de início: sem controle.
+    if (dataInicioISO && dia.data < dataInicioISO) continue
     // Jornada em andamento (dia futuro) nunca é falta nem débito definitivo
     if (dia.data > hoje) continue
 
@@ -142,10 +151,17 @@ export async function calcularPreviaApuracao(
   const hoje = hojeISOBrasil()
   const itens: PreviaApuracaoFuncionario[] = []
 
+  // HOTFIX 07C.1 — data oficial de início do Banco de Horas: competências
+  // anteriores a ela não são apuradas (nenhum débito de ausência fictício).
+  const dataInicioBH = await getDataInicioBancoHoras()
+  const competenciaCorte = competenciaInicioBancoHoras(dataInicioBH)
+
   for (const func of lote.funcionarios) {
     if (funcionarioId && func.id !== funcionarioId) continue
     const d = lote.dadosPorFuncionario.get(func.id)
     if (!d) continue
+
+    if (competenciaCorte && competencia < competenciaCorte) continue
 
     const calc = construirEspelhoMensal({
       ano,
@@ -159,7 +175,7 @@ export async function calcularPreviaApuracao(
       feriados: feriadosList,
     })
 
-    const agg = agregarPreviaDeDias(calc.dias, hoje)
+    const agg = agregarPreviaDeDias(calc.dias, hoje, dataInicioBH)
     itens.push({
       funcionarioId: func.id,
       nome: func.nome,

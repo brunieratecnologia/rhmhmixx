@@ -25,6 +25,7 @@ import type {
 } from '@/types/rh'
 import { feriadosService } from './rh'
 import pb from '@/lib/pocketbase/client'
+import { getDataInicioBancoHoras, competenciaInicioBancoHoras } from './bancoHorasRelatorioService'
 
 /**
  * Constantes da CLT / Acordo Individual MH MIXX:
@@ -428,6 +429,12 @@ export async function carregarDadosRelatorioHorasExtras(
   let valorTotalGeral = 0
   let countComHE = 0
 
+  // HOTFIX 07C.1 — mesmo corte da data oficial de início do Banco de Horas:
+  // dias anteriores a ela no mês de início são "sem controle" (sem débito/crédito).
+  const dataInicioBH = await getDataInicioBancoHoras()
+  const dataInicioISOHE =
+    `${ano}-${padMes}` === competenciaInicioBancoHoras(dataInicioBH) ? dataInicioBH : undefined
+
   for (const func of todosFuncionarios) {
     const regFunc = registrosPorFunc.get(func.id) || []
     const tratFunc = tratamentosPorFunc.get(func.id) || []
@@ -453,6 +460,7 @@ export async function carregarDadosRelatorioHorasExtras(
       mes,
       diasEspelho: espelho.dias,
       lancamentosManuais: manuaisFunc,
+      dataInicioISO: dataInicioISOHE,
     })
 
     const resumo = calcularResumoHorasExtras({

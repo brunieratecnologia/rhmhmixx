@@ -8,7 +8,8 @@ import {
   type JornadaVinculosInfo,
 } from '@/services/rh'
 import type { Empresa, User, Jornada, Feriado, TipoFeriado } from '@/types/rh'
-import { maskCNPJ, maskPhone, formatBRDate } from '@/lib/formatters'
+import { maskCNPJ, maskPhone, formatBRDate, toDateInputValue } from '@/lib/formatters'
+import { DATA_INICIO_BANCO_HORAS_PADRAO } from '@/services/bancoHorasRelatorioService'
 import pb from '@/lib/pocketbase/client'
 import { useToast } from '@/hooks/use-toast'
 import {
@@ -88,6 +89,8 @@ export default function Configuracoes() {
   const [email, setEmail] = useState('')
   const [fusoHorario, setFusoHorario] = useState('America/Sao_Paulo')
   const [responsavelRh, setResponsavelRh] = useState('')
+  // HOTFIX 07C.1 — data oficial de início do Banco de Horas (AAAA-MM-DD, default 01/10/2026)
+  const [dataInicioBancoHoras, setDataInicioBancoHoras] = useState(DATA_INICIO_BANCO_HORAS_PADRAO)
   const [logoFile, setLogoFile] = useState<File | null>(null)
   const [logoPreview, setLogoPreview] = useState<string | null>(null)
   const [savingEmpresa, setSavingEmpresa] = useState(false)
@@ -142,6 +145,7 @@ export default function Configuracoes() {
         setEmail(emp.email || '')
         setFusoHorario(emp.fuso_horario || 'America/Sao_Paulo')
         setResponsavelRh(emp.responsavel_rh || '')
+        setDataInicioBancoHoras(emp.data_inicio_banco_horas || DATA_INICIO_BANCO_HORAS_PADRAO)
         if (emp.logotipo) {
           setLogoPreview(pb.files.getURL(emp, emp.logotipo))
         }
@@ -396,6 +400,10 @@ export default function Configuracoes() {
       formData.append('email', email.trim())
       formData.append('fuso_horario', fusoHorario)
       formData.append('responsavel_rh', responsavelRh.trim())
+      formData.append(
+        'data_inicio_banco_horas',
+        dataInicioBancoHoras || DATA_INICIO_BANCO_HORAS_PADRAO,
+      )
       if (logoFile) {
         formData.append('logotipo', logoFile)
       }
@@ -745,6 +753,31 @@ export default function Configuracoes() {
                   onChange={(e) => setResponsavelRh(e.target.value)}
                   className="h-10 text-xs sm:text-sm"
                 />
+              </div>
+            </div>
+
+            {/* HOTFIX 07C.1 — Data oficial de início do Banco de Horas */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <Label
+                  htmlFor="dataInicioBancoHoras"
+                  className="text-xs font-semibold text-slate-700"
+                >
+                  Data oficial de início do Banco de Horas
+                </Label>
+                <Input
+                  id="dataInicioBancoHoras"
+                  type="date"
+                  value={toDateInputValue(dataInicioBancoHoras)}
+                  onChange={(e) =>
+                    setDataInicioBancoHoras(e.target.value || DATA_INICIO_BANCO_HORAS_PADRAO)
+                  }
+                  className="h-10 text-xs sm:text-sm"
+                />
+                <p className="text-[11px] text-slate-400">
+                  A apuração automática do Banco de Horas considera apenas dias a partir desta data.
+                  Dias anteriores são "sem controle" (sem débito nem crédito). Padrão: 01/10/2026.
+                </p>
               </div>
             </div>
 

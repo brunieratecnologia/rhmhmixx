@@ -16,8 +16,41 @@ import type {
   BancoHorasLancamento,
   Feriado,
 } from '@/types/rh'
-import { feriadosService } from './rh'
+import { feriadosService, empresaService } from './rh'
 import pb from '@/lib/pocketbase/client'
+import { DATA_INICIO_BANCO_HORAS_PADRAO } from '@/types/rh'
+
+/**
+ * HOTFIX 07C.1 — DATA OFICIAL DE INÍCIO DO BANCO DE HORAS.
+ * O controle do banco de horas só vale a partir da data configurada em
+ * Configurações → Empresa (`empresa.data_inicio_banco_horas`, padrão
+ * 01/10/2026 — confirmado pelo proprietário). Competências ANTERIORES a essa
+ * data não são apuradas (não geram débito de ausência nem crédito); já as
+ * movimentações gravadas (pagamentos, compensações, ajustes e estornos) de
+ * qualquer período continuam sendo exibidas normalmente — o corte é sobre a
+ * APURAÇÃO AUTOMÁTICA, não sobre o extrato financeiro.
+ */
+export async function getDataInicioBancoHoras(): Promise<string> {
+  try {
+    const empresa = await empresaService.get()
+    const data = (
+      empresa as { data_inicio_banco_horas?: string } | null
+    )?.data_inicio_banco_horas?.slice(0, 10)
+    if (data && /^\d{4}-\d{2}-\d{2}$/.test(data)) return data
+  } catch (err) {
+    console.warn('Não foi possível ler a data oficial de início do Banco de Horas:', err)
+  }
+  return DATA_INICIO_BANCO_HORAS_PADRAO
+}
+
+/**
+ * Converte a data oficial para a competência (AAAA-MM) em que a apuração
+ * automática começa. Sem data válida, devolve null (sem corte).
+ */
+export function competenciaInicioBancoHoras(dataInicioISO: string): string | null {
+  if (!dataInicioISO || !/^\d{4}-\d{2}-\d{2}$/.test(dataInicioISO)) return null
+  return dataInicioISO.slice(0, 7)
+}
 
 export interface ExtratoItemBancoHoras {
   id: string
@@ -143,6 +176,36 @@ export function filtrarLancamentosAteDataCorte(
 }
 
 /**
+ * HOTFIX 07C.1 — DATA OFICIAL DE INÍCIO DO BANCO DE HORAS.
+ * Padrão 01/10/2026, confirmado pelo proprietário (mês de implantação do ponto
+ * foi setembro/2026; o controle oficial do banco começou em 01/10/2026).
+ */
+export const DATA_INICIO_BANCO_HORAS_PADRAO = '2026-10-01'
+
+/**
+ * Lê a data oficial de início do Banco de Horas das configurações da empresa
+ * (coleção `empresa`, campo `data_inicio_banco_horas`).
+ * Fallback silencioso: sem registro ou sem o campo, usa o padrão 01/10/2026.
+ */
+export async function getDataInicioBancoHoras(): Promise<string> {
+  try {
+    const registro = await pb.collection('empresa').getFirstListItem('')
+    const valor = (registro as unknown as Record<string, unknown>)?.data_inicio_banco_horas
+    return typeof valor === 'string' && valor ? valor.slice(0, 10) : DATA_INICIO_BANCO_HORAS_PADRAO
+  } catch {
+    return DATA_INICIO_BANCO_HORAS_PADRAO
+  }
+}
+
+/**
+ * Converte a data oficial de início (AAAA-MM-DD) na competência (AAAA-MM) em que
+ * a apuração automática do Banco de Horas começa. Data vazia → corte desativado.
+ */
+export function competenciaInicioBancoHoras(dataInicioISO: string | null | undefined): string {
+  return dataInicioISO ? dataInicioISO.slice(0, 7) : ''
+}
+
+/**
  * FONTE LÓGICA ÚNICA — remove da coleção `banco_horas` os lançamentos
  * automáticos de apuração, pois os mesmos créditos/débitos já são
  * recalculados pelo motor do espelho de ponto. Sem isso, cada crédito
@@ -176,6 +239,10 @@ export async function carregarDadosRelatorioBancoHoras(
   const ultimoDia = new Date(Date.UTC(ano, mes, 0)).getUTCDate()
   const endStr = `${ano}-${padMes}-${String(ultimoDia).padStart(2, '0')}`
   const competenciaAlvo = `${ano}-${padMes}`
+
+  // HOTFIX 07C.1 — data oficial de início do Banco de Horas (padrão 01/10/2026)
+  const dataInicioBancoHoras = await getDataInicioBancoHoras()
+  const competenciaCorteOficial = competenciaInicioBancoHoras(dataInicioBancoHoras)
 
   // 1. Carrega todos os funcionários com relacionamentos
   const todosFuncionarios = await pb.collection('funcionarios').getFullList<Funcionario>({
@@ -309,6 +376,11 @@ export async function carregarDadosRelatorioBancoHoras(
     const histJornadas = histJornadasPorFunc.get(func.id) || []
     const lancamentosManuais = lancamentosManuaisPorFunc.get(func.id) || []
 
+    // HOTFIX 07C.1 — corte pela data oficial de início do Banco de Horas:
+    // a apuração automática só começa na competência da data oficial (max entre
+    // a data configurada e a primeira competência com dados do colaborador).
+    const competenciaInicioOficial = competenciaInicioBancoHoras(dataInicioBancoHoras)
+
     // Primeira competência com qualquer dado pertinente deste colaborador
     const competenciasCandidatas: string[] = [competenciaAlvo]
     for (const r of regsTodos) competenciasCandidatas.push(r.data_utc.slice(0, 7))
@@ -318,7 +390,11 @@ export async function carregarDadosRelatorioBancoHoras(
     for (const f of ferTodas) competenciasCandidatas.push(f.data_inicio.slice(0, 7))
     for (const l of lancamentosManuais)
       if (l.data_referencia) competenciasCandidatas.push(l.data_referencia.slice(0, 7))
-    const competenciaInicio = competenciasCandidatas.filter(Boolean).sort()[0] || competenciaAlvo
+    const primeiraComDados = competenciasCandidatas.filter(Boolean).sort()[0] || competenciaAlvo
+    const competenciaInicio =
+      competenciaInicioOficial && competenciaInicioOficial > primeiraComDados
+        ? competenciaInicioOficial
+        : primeiraComDados
 
     // Apuração mês a mês, da primeira competência com dados até a competência consultada
     const itensHistoricos: ExtratoItemBancoHoras[] = []
@@ -372,9 +448,21 @@ export async function carregarDadosRelatorioBancoHoras(
         mes: mesCursor,
         diasEspelho: espelho.dias,
         lancamentosManuais: lancMes,
+        dataInicioISO: competencia === competenciaCorteOficial ? dataInicioBancoHoras : undefined,
       })
 
-      itensHistoricos.push(...extratoMes)
+      // HOTFIX 07C.1 — competências ANTERIORES à data oficial não são apuradas
+      // (sem débito de ausência/crédito), MAS movimentações GRAVADAS (pagamentos,
+      // compensações, ajustes e estornos — origem ajuste_admin) dessas
+      // competências continuam sendo exibidas: o corte é apenas sobre a
+      // apuração automática, não sobre o extrato financeiro.
+      const competenciaAnteriorAoCorte =
+        !!competenciaInicioOficial && competencia < competenciaInicioOficial
+      if (!competenciaAnteriorAoCorte) {
+        itensHistoricos.push(...extratoMes)
+      } else {
+        itensHistoricos.push(...extratoMes.filter((item) => item.origem === 'ajuste_admin'))
+      }
 
       // Avança para a competência seguinte
       mesCursor++
@@ -510,12 +598,22 @@ export function construirExtratoFuncionario(params: {
   mes: number
   diasEspelho: DiaEspelhoCalculado[]
   lancamentosManuais: BancoHorasLancamento[]
+  /**
+   * HOTFIX 07C.1 — data oficial de início do Banco de Horas (AAAA-MM-DD).
+   * Informada APENAS na competência de início: dias ANTERIORES a ela dentro
+   * desse mês são "sem controle" — nenhum débito de ausência, nenhum crédito.
+   * Dias a partir dela seguem o cálculo normal.
+   */
+  dataInicioISO?: string
 }): ExtratoItemBancoHoras[] {
-  const { diasEspelho, lancamentosManuais } = params
+  const { diasEspelho, lancamentosManuais, dataInicioISO } = params
   const itens: ExtratoItemBancoHoras[] = []
 
   // 1. Processa os dias do espelho de ponto da competência
   for (const dia of diasEspelho) {
+    // HOTFIX 07C.1 — dia anterior à data oficial de início: período "sem controle".
+    // Não gera débito (nem falta, atraso ou variação) e não gera crédito.
+    if (dataInicioISO && dia.data < dataInicioISO) continue
     // Crédito pós-saída, antecipação >= 30min ou dia de folga
     if (dia.horasBancoCreditoMinutos > 0) {
       const ehFolga = dia.ehDiaFolga || dia.ehFeriado

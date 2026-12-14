@@ -21,6 +21,8 @@ export interface Empresa {
   logotipo?: string
   fuso_horario: string
   responsavel_rh: string
+  /** HOTFIX 07C.1 — data oficial de início do Banco de Horas (AAAA-MM-DD). */
+  data_inicio_banco_horas?: string
   created: string
   updated: string
 }
@@ -79,6 +81,13 @@ export interface Jornada {
 
 /** Hotfix 04 — regime de tratamento das horas excedentes (v0.0.61) */
 export type RegimeHorasExcedentes = 'banco_horas_acumulativo' | 'pagamento_mensal'
+
+/**
+ * HOTFIX 07C.1 — Data oficial de início do Banco de Horas (AAAA-MM-DD).
+ * Apurações automáticas (relatório e apuração persistida) só consideram
+ * competências a partir desta data. Vazia = sem corte (comportamento antigo).
+ */
+export const DATA_INICIO_BANCO_HORAS_PADRAO = '2026-10-01'
 
 export interface Funcionario {
   id: string

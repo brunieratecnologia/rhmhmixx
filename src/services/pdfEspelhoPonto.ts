@@ -6,6 +6,15 @@
  * Fonte dos dados de ajuste: os TratamentoPonto já interpretados pelo motor do espelho
  * (MarcacaoInterpreta.tratamento / horarioOriginal / motivoCorrecao / motivoAnulacao),
  * sem nova consulta ao banco.
+ *
+ * Paginação (rígida):
+ * - TODA página reserva TOP_CONTEUDO no topo (cabeçalho carimbado depois, em todas as páginas) e
+ *   MARGEM_INFERIOR no pé (rodapé paginado carimbado depois).
+ * - Todo autoTable recebe margin completo (top/bottom) — margem parcial fazia o bloco de totalizadores
+ *   iniciar em y≈0 na página nova, sendo sobreposto pelo cabeçalho/título.
+ * - Espaço disponível é verificado ANTES de cada bloco (título, resumo, ajustes, assinaturas) usando a
+ *   posição final EFETIVA (lastAutoTable.finalY), nunca contagem fixa de linhas.
+ * - O bloco RESUMO DA APURAÇÃO é atômico: nunca é dividido entre páginas.
  */
 import { jsPDF } from 'jspdf'
 import { autoTable } from 'jspdf-autotable'
@@ -25,6 +34,15 @@ const ROXO_RGB = { r: 124, g: 58, b: 237 } // #7C3AED
 const DOURADO_TUPLE = [DOURADO_RGB.r, DOURADO_RGB.g, DOURADO_RGB.b] as [number, number, number]
 
 const EMPRESA_PADRAO = 'MH MIXX AÇAÍ E FRUTAS CONGELADAS'
+
+/** Primeira linha útil do conteúdo: abaixo do cabeçalho (faixa + nome + título + competência). */
+const TOP_CONTEUDO = 29
+/** Espaço reservado ao rodapé paginado em TODAS as páginas. */
+const MARGEM_INFERIOR = 16
+/** Altura do bloco legenda + assinaturas (reservada antes de desenhá-lo). */
+const ALTURA_BLOCO_ASSINATURA = 32
+/** Altura do bloco RESUMO DA APURAÇÃO (título + tabela de 2 linhas) — usado na checagem de espaço. */
+const ALTURA_BLOCO_RESUMO = 26
 
 /** Folha completa de um colaborador na competência (dados já interpretados pelo motor do espelho). */
 interface FolhaPdf {
@@ -75,6 +93,40 @@ async function carregarEmpresa(empresaInfo?: Empresa | null): Promise<Empresa | 
 
 function nomeEmpresa(empresaInfo?: Empresa | null): string {
   return empresaInfo?.nome_fantasia?.trim() || empresaInfo?.razao_social?.trim() || EMPRESA_PADRAO
+}
+
+type UltimaTabela = { lastAutoTable?: { finalY: number } }
+
+/** Posição final EFETIVA da última tabela impressa (base para posicionar o próximo bloco). */
+function finalYUltimaTabela(doc: jsPDF, fallback: number): number {
+  const y = (doc as unknown as UltimaTabela).lastAutoTable?.finalY
+  return typeof y === 'number' ? y : fallback
+}
+
+/** Limite inferior útil do conteúdo na página atual. */
+function limiteInferior(doc: jsPDF): number {
+  return doc.internal.pageSize.getHeight() - MARGEM_INFERIOR
+}
+
+/**
+ * Garante espaço para um bloco de `alturaNecessaria` mm a partir de y.
+ * Sem espaço: abre página nova e devolve TOP_CONTEUDO. Nunca desenha sobre cabeçalho/rodapé.
+ */
+function garantirEspaco(doc: jsPDF, y: number, alturaNecessaria: number): number {
+  if (y + alturaNecessaria > limiteInferior(doc)) {
+    doc.addPage()
+    return TOP_CONTEUDO
+  }
+  return y
+}
+
+/** Título de seção em negrito (RESUMO DA APURAÇÃO, HISTÓRICO DE AJUSTES DE PONTO). */
+function desenharTituloSecao(doc: jsPDF, titulo: string, y: number): number {
+  doc.setFont('helvetica', 'bold')
+  doc.setFontSize(9)
+  doc.setTextColor(15, 15, 15)
+  doc.text(titulo, 14, y + 4)
+  return y + 7
 }
 
 /**
@@ -131,7 +183,7 @@ function desenharCabecalhoRodape(
   }
 }
 
-/** Identificação do colaborador no topo da folha. */
+/** Identificação do colaborador no topo da folha (cargo com coluna larga, sem cortar). */
 function desenharIdentificacao(doc: jsPDF, folha: FolhaPdf): number {
   const f = folha.funcionario
   const jornada = f.expand?.jornada_atual
@@ -140,29 +192,32 @@ function desenharIdentificacao(doc: jsPDF, folha: FolhaPdf): number {
     : 'Padrão CLT 44h semanais'
 
   autoTable(doc, {
-    startY: 29,
-    margin: { left: 14, right: 14 },
+    startY: TOP_CONTEUDO,
+    margin: { left: 14, right: 14, top: TOP_CONTEUDO, bottom: MARGEM_INFERIOR },
     theme: 'grid',
     styles: { fontSize: 8, cellPadding: 1.8, lineWidth: 0.15, textColor: [15, 15, 15] },
     body: [
       [
-        `Colaborador: ${f.nome}`,
+        { content: `Colaborador: ${f.nome}`, colSpan: 2 },
         `Matrícula: ${f.matricula || '---'}`,
-        `Departamento: ${f.expand?.departamento?.nome || 'Não definido'}`,
-        `Cargo: ${f.expand?.cargo?.nome || 'Não definido'}`,
+        `Situação: ${situacaoLabel(f.situacao)}`,
       ],
-      [`Jornada: ${jornadaDesc}`, `Situação: ${situacaoLabel(f.situacao)}`, '', ''],
+      [
+        { content: `Cargo: ${f.expand?.cargo?.nome || 'Não definido'}`, colSpan: 2 },
+        `Departamento: ${f.expand?.departamento?.nome || 'Não definido'}`,
+        `Jornada: ${jornadaDesc}`,
+      ],
     ],
     columnStyles: {
-      0: { cellWidth: 70 },
-      1: { cellWidth: 40 },
-      2: { cellWidth: 50 },
+      0: { cellWidth: 48 },
+      1: { cellWidth: 58 },
+      2: { cellWidth: 38 },
       3: { cellWidth: 'auto' },
     },
     alternateRowStyles: { fillColor: [248, 246, 240] },
   })
 
-  return (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 4
+  return finalYUltimaTabela(doc, TOP_CONTEUDO) + 4
 }
 
 function situacaoLabel(situacao: string): string {
@@ -170,6 +225,13 @@ function situacaoLabel(situacao: string): string {
   if (situacao === 'em_ferias') return 'Em Férias'
   if (situacao === 'afastado') return 'Afastado'
   return 'Desligado'
+}
+
+/** Sigla padronizada do dia da semana (Seg, Ter, …, Dom) — não quebra em duas linhas. */
+function siglaDiaSemana(dataISO: string | null | undefined, label: string): string {
+  const d = new Date(`${String(dataISO || '').slice(0, 10)}T12:00:00Z`)
+  if (!Number.isNaN(d.getTime())) return SIGLA_DIA[d.getUTCDay()]
+  return label
 }
 
 interface LinhaAjuste {
@@ -243,7 +305,7 @@ function corpoDias(folha: FolhaPdf): string[][] {
 
     return [
       `${String(d.diaNumero).padStart(2, '0')}/${dataBR(d.data).slice(3)}`,
-      d.diaSemanaLabel,
+      siglaDiaSemana(d.data, d.diaSemanaLabel),
       d.previstoFormatado || '--',
       marcações || '--',
       d.realizadoFormatado || '--',
@@ -286,7 +348,8 @@ const COLUMN_STYLES_DIAS = {
 function desenharTabelaDias(doc: jsPDF, folha: FolhaPdf, startY: number): number {
   autoTable(doc, {
     startY,
-    margin: { left: 14, right: 14, top: 29, bottom: 16 },
+    // Cabeçalho da tabela é repetido automaticamente nas páginas seguintes (margin.top reservado).
+    margin: { left: 14, right: 14, top: TOP_CONTEUDO, bottom: MARGEM_INFERIOR },
     head: [headDias()],
     body: corpoDias(folha),
     theme: 'grid',
@@ -310,23 +373,23 @@ function desenharTabelaDias(doc: jsPDF, folha: FolhaPdf, startY: number): number
       }
     },
   })
-  return (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 4
+  return finalYUltimaTabela(doc, startY) + 4
 }
 
-/** Totais da competência + saldo do Banco de Horas (+HH:MM/-HH:MM). */
+/** Bloco RESUMO DA APURAÇÃO (totalizadores da competência) — sempre desenhado como um todo. */
 function desenharTotais(doc: jsPDF, folha: FolhaPdf, startY: number): number {
   const r = folha.resumo
   // Totais recalculados a partir dos PRÓPRIOS dias renderizados na folha:
-  // garante Saldo do Mês = Total Realizado − Total Previsto (soma das diferenças diárias),
+  // garante Diferença Bruta = Total Realizado − Total Previsto (soma das diferenças diárias),
   // em vez de depender dos agregados do resumo.
   const t = resumirTotaisRodape(folha.dias, r)
-  const saldo = t.saldoLiquidoMinutos
+  const diferencaBruta = t.saldoLiquidoMinutos
   // Saldo negativo não gera crédito: o campo só aparece com saldo positivo
   const creditoMes = t.creditoMesMinutos
 
   autoTable(doc, {
     startY,
-    margin: { left: 14, right: 14 },
+    margin: { left: 14, right: 14, top: TOP_CONTEUDO, bottom: MARGEM_INFERIOR },
     theme: 'grid',
     styles: { fontSize: 8, cellPadding: 1.8, lineWidth: 0.15, textColor: [15, 15, 15] },
     body: [
@@ -339,7 +402,7 @@ function desenharTotais(doc: jsPDF, folha: FolhaPdf, startY: number): number {
       [
         `Total previsto: ${minutesToSignedString(t.previstoMinutos)}`,
         `Total realizado: ${minutesToSignedString(t.realizadoMinutos)}`,
-        `Saldo líquido: ${minutesToSignedString(saldo)}`,
+        `Diferença bruta: ${minutesToSignedString(diferencaBruta)}`,
         creditoMes > 0
           ? `Crédito do Mês: +${minutesToTimeString(creditoMes)}`
           : 'Crédito do Mês: —',
@@ -354,7 +417,7 @@ function desenharTotais(doc: jsPDF, folha: FolhaPdf, startY: number): number {
     alternateRowStyles: { fillColor: [248, 246, 240] },
   })
 
-  return (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 4
+  return finalYUltimaTabela(doc, startY) + 4
 }
 
 /** Desenha a tabela de ajustes (marcação original → ajustada, responsável, justificativa). */
@@ -364,7 +427,7 @@ function desenharAjustes(doc: jsPDF, folha: FolhaPdf, startY: number): number {
 
   autoTable(doc, {
     startY,
-    margin: { left: 14, right: 14, top: 29, bottom: 16 },
+    margin: { left: 14, right: 14, top: TOP_CONTEUDO, bottom: MARGEM_INFERIOR },
     head: [['Data', 'Marcação original', 'Ajustada', 'Responsável', 'Justificativa']],
     body: linhas.map((a) => [
       dataBR(a.data),
@@ -396,7 +459,7 @@ function desenharAjustes(doc: jsPDF, folha: FolhaPdf, startY: number): number {
       }
     },
   })
-  return (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 4
+  return finalYUltimaTabela(doc, startY) + 4
 }
 
 /** Bloco de legenda [AJ] [CORR] [ANUL] [AUTO] + linhas de assinatura. */
@@ -431,16 +494,39 @@ function desenharRodapeFolha(doc: jsPDF, startY: number): number {
   return y + 14
 }
 
-/** Renderiza UMA folha completa; retorna true se abriu página nova (o chamador decide addPage). */
+/**
+ * Renderiza UMA folha completa com a paginação rígida do documento:
+ * PÁGINA 1: cabeçalho (carimbado no fim) + identificação + tabela de marcações diárias.
+ * PÁGINA(S) SEGUINTE(S), QUANDO NECESSÁRIA(S): identificação + RESUMO DA APURAÇÃO agrupado +
+ * HISTÓRICO DE AJUSTES DE PONTO + legenda + assinaturas.
+ * Quantas páginas forem necessárias — sem limite artificial.
+ */
 function desenharFolhaEm(doc: jsPDF, folha: FolhaPdf, competencia: string) {
   const identY = desenharIdentificacao(doc, folha)
   let y = desenharTabelaDias(doc, folha, identY)
+
+  // Bloco de resumo é atômico: se não couber inteiro abaixo da tabela, vai para página nova
+  // levando a identificação do funcionário (competência já consta no cabeçalho de toda página).
+  if (y + ALTURA_BLOCO_RESUMO > limiteInferior(doc)) {
+    doc.addPage()
+    y = desenharIdentificacao(doc, folha)
+  }
+  y = garantirEspaco(doc, y, ALTURA_BLOCO_RESUMO)
+  y = desenharTituloSecao(doc, 'RESUMO DA APURAÇÃO', y)
   y = desenharTotais(doc, folha, y)
-  y = desenharAjustes(doc, folha, y)
+
+  // Histórico de ajustes com título próprio (só quando existirem ajustes)
+  if (coletarAjustes(folha).length > 0) {
+    y = garantirEspaco(doc, y, 26) // título + cabeçalho + primeira linha da tabela
+    y = desenharTituloSecao(doc, 'HISTÓRICO DE AJUSTES DE PONTO', y)
+    y = desenharAjustes(doc, folha, y)
+  }
+
+  // Legenda + assinaturas: reserva o espaço do bloco inteiro (nunca corta assinatura)
+  y = garantirEspaco(doc, y, ALTURA_BLOCO_ASSINATURA)
+  desenharRodapeFolha(doc, y)
   void competencia
 }
-
-const MARGEM_RODAPE_FOLHA = 45 // assinaturas + legenda
 
 /**
  * PDF individual do Espelho de Ponto do colaborador na competência (A4 retrato).
@@ -485,17 +571,6 @@ export async function gerarPdfEspelhoFuncionario(params: {
 
   desenharFolhaEm(doc, folha, competencia)
 
-  // Legenda + assinaturas no fim (respeitando o rodapé do documento)
-  const finalY =
-    (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable?.finalY || 29
-  const height = doc.internal.pageSize.getHeight()
-  let y = finalY
-  if (y > height - MARGEM_RODAPE_FOLHA) {
-    doc.addPage()
-    y = 29
-  }
-  desenharRodapeFolha(doc, y)
-
   desenharCabecalhoRodape(doc, titulo, competencia, empresaNome)
 
   doc.save(
@@ -507,6 +582,7 @@ export async function gerarPdfEspelhoFuncionario(params: {
 /**
  * PDF coletivo: uma folha por colaborador com vínculo na competência; 1 funcionário por página
  * (addPage entre eles), continuidade em múltiplas páginas quando a tabela não couber.
+ * Reutiliza exatamente o mesmo gerador da folha individual (desenharFolhaEm).
  */
 export async function gerarPdfEspelhoColetivo(params: {
   folhas: FolhaPdfColetivo[]
@@ -523,21 +599,10 @@ export async function gerarPdfEspelhoColetivo(params: {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
   const competencia = `${MESES[mes - 1]}/${ano}`
   const titulo = 'ESPELHO DE PONTO MENSAL — FOLHAS DO MÊS (COLETIVO)'
-  const height = doc.internal.pageSize.getHeight()
 
   folhas.forEach((folha, idx) => {
     if (idx > 0) doc.addPage()
     desenharFolhaEm(doc, folha, competencia)
-
-    // Legenda + assinaturas no fim da folha deste colaborador
-    const finalY =
-      (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable?.finalY || 29
-    let y = finalY
-    if (y > height - MARGEM_RODAPE_FOLHA) {
-      doc.addPage()
-      y = 29
-    }
-    desenharRodapeFolha(doc, y)
   })
 
   desenharCabecalhoRodape(doc, titulo, competencia, empresaNome)

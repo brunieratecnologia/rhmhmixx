@@ -15,16 +15,37 @@
  * - Espaço disponível é verificado ANTES de cada bloco (título, resumo, ajustes, assinaturas) usando a
  *   posição final EFETIVA (lastAutoTable.finalY), nunca contagem fixa de linhas.
  * - O bloco RESUMO DA APURAÇÃO é atômico: nunca é dividido entre páginas.
+ *
+ * HOTFIX 07C.8C.2 — dias futuros / jornada em andamento / apuração parcial:
+ * - Dias FUTUROS de trabalho: traço em Realizado e Diferença, "FUTURO" em
+ *   Ocorrências — sem falta, atraso nem débito (classificação de elegibilidade
+ *   espelha os critérios de src/services/totaisRodapeEspelho.ts, que não exporta
+ *   os auxiliares de estado);
+ * - Dia atual EM ANDAMENTO (antes do fim previsto): traço na Diferença,
+ *   "EM ANDAMENTO" em Ocorrências — marcação incompleta não é irregularidade;
+ * - Dia atual com horário previsto encerrado e marcações incompletas:
+ *   "PENDENTE DE CONFERÊNCIA" — sem inventar marcações nem débito definitivo;
+ * - Folgas e feriados preservam a identificação correspondente (sem débitos fictícios);
+ * - Dias passados: regras existentes preservadas.
+ * - Data/hora atuais sempre em America/Sao_Paulo (Intl), nunca fixadas no código;
+ * - Todas as páginas de continuação ganham reidentificação (nome completo +
+ *   matrícula + competência);
+ * - Competência em andamento exibe a mensagem de APURAÇÃO PARCIAL junto ao resumo.
  */
 import { jsPDF } from 'jspdf'
 import { autoTable } from 'jspdf-autotable'
-import type { Funcionario, Empresa } from '@/types/rh'
+import type { Funcionario, Empresa, DiaSemanaSigla } from '@/types/rh'
 import type {
   DiaEspelhoCalculado,
   ResumoEspelhoMensal,
   MarcacaoInterpreta,
 } from '@/lib/calculoHoras'
-import { minutesToSignedString, minutesToTimeString } from '@/lib/calculoHoras'
+import {
+  minutesToSignedString,
+  minutesToTimeString,
+  getHorarioDiaJornada,
+  timeStringToMinutes,
+} from '@/lib/calculoHoras'
 import pb from '@/lib/pocketbase/client'
 import { resumirTotaisRodape } from '@/services/totaisRodapeEspelho'
 
@@ -43,12 +64,23 @@ const MARGEM_INFERIOR = 16
 const ALTURA_BLOCO_ASSINATURA = 32
 /** Altura do bloco RESUMO DA APURAÇÃO (título + tabela de 2 linhas) — usado na checagem de espaço. */
 const ALTURA_BLOCO_RESUMO = 26
+/** Espaço extra reservado à mensagem de apuração parcial (até 2 linhas), quando aplicável. */
+const ALTURA_MENSAGEM_PARCIAL = 9
+/** Mensagem exata de apuração parcial (exigida pela homologação 07C.8C.2). */
+const MSG_APURACAO_PARCIAL =
+  'APURAÇÃO PARCIAL — DIAS FUTUROS E JORNADAS EM ANDAMENTO NÃO CONTABILIZADOS NO SALDO.'
 
 /** Folha completa de um colaborador na competência (dados já interpretados pelo motor do espelho). */
 interface FolhaPdf {
   funcionario: Funcionario
   dias: DiaEspelhoCalculado[]
   resumo: ResumoEspelhoMensal
+}
+
+export interface FolhaPdfColetivo {
+  funcionario: Funcionario
+  dias: DiaEspelhoCalculado[]
+  resumo: ResumoEspelhoMensal | null
 }
 
 const MESES = [
@@ -109,6 +141,71 @@ function limiteInferior(doc: jsPDF): number {
 }
 
 /**
+ * Data de hoje no fuso America/Sao_Paulo (YYYY-MM-DD) — mesmo critério de
+ * src/services/totaisRodapeEspelho.ts.
+ */
+function hojeISO_SP(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date())
+  } catch {
+    return new Date().toISOString().slice(0, 10)
+  }
+}
+
+/** Hora atual no fuso America/Sao_Paulo, em minutos desde 00:00 (0–1439). */
+function agoraMinutosSP(): number {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    const [h, m] = fmt
+      .format(new Date())
+      .split(':')
+      .map((v) => parseInt(v, 10))
+    return (h % 24) * 60 + m
+  } catch {
+    const d = new Date()
+    return (d.getUTCHours() * 60 + d.getUTCMinutes() + 180) % 1440
+  }
+}
+
+/** Data atual no fuso America/Sao_Paulo, formato DD/MM/AAAA (referência da apuração parcial). */
+function hojeBRReferencia(): string {
+  const [a, m, d] = hojeISO_SP().split('-')
+  return `${d}/${m}/${a}`
+}
+
+/** A competência (ano/mes) está em andamento (mês atual ou futuro)? Encerradas não recebem o aviso. */
+function competenciaEmAndamento(ano: number, mes: number): boolean {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+    }).format(new Date())
+    const [aAtual, mesAtual] = parts.split('-').map((v) => parseInt(v, 10))
+    return ano > aAtual || (ano === aAtual && mes >= mesAtual)
+  } catch {
+    const d = new Date()
+    return ano > d.getFullYear() || (ano === d.getFullYear() && mes >= d.getMonth() + 1)
+  }
+}
+
+/** Mensagem de apuração parcial da competência, ou null quando a competência está encerrada. */
+function mensagemApuracaoParcial(ano: number, mes: number): string | null {
+  if (!competenciaEmAndamento(ano, mes)) return null
+  return `${MSG_APURACAO_PARCIAL} Data de referência: ${hojeBRReferencia()}.`
+}
+
+/**
  * Garante espaço para um bloco de `alturaNecessaria` mm a partir de y.
  * Sem espaço: abre página nova e devolve TOP_CONTEUDO. Nunca desenha sobre cabeçalho/rodapé.
  */
@@ -132,12 +229,16 @@ function desenharTituloSecao(doc: jsPDF, titulo: string, y: number): number {
 /**
  * Cabeçalho institucional MH MIXX + rodapé paginado, desenhados em TODAS as páginas.
  * Acentos dourado/roxo somente na faixa e no título — corpo em preto no branco.
+ * `identificacaoPorPagina` devolve a linha de reidentificação do funcionário para
+ * páginas de continuação (nome + matrícula + competência), dentro da margem superior
+ * homologada (29 mm) — nunca provoca sobreposição com o conteúdo.
  */
 function desenharCabecalhoRodape(
   doc: jsPDF,
   titulo: string,
   competencia: string,
   empresaNome: string,
+  identificacaoPorPagina?: (pagina: number) => string | null,
 ) {
   const totalPaginas = doc.getNumberOfPages()
   for (let i = 1; i <= totalPaginas; i++) {
@@ -170,6 +271,17 @@ function desenharCabecalhoRodape(
       14,
       24.5,
     )
+
+    // HOTFIX 07C.8C.2 — páginas de continuação: reidentificação do funcionário
+    // (nome completo + matrícula + competência). Espaço reservado dentro da margem
+    // superior homologada (29 mm) — o conteúdo começa em TOP_CONTEUDO.
+    const linhaIdent = identificacaoPorPagina?.(i)
+    if (linhaIdent && i > 1) {
+      doc.setFont('helvetica', 'bold')
+      doc.setFontSize(7.5)
+      doc.setTextColor(15, 15, 15)
+      doc.text(linhaIdent, 14, 27.3, { maxWidth: width - 28 })
+    }
 
     // Rodapé com paginação
     doc.setDrawColor(DOURADO_RGB.r, DOURADO_RGB.g, DOURADO_RGB.b)
@@ -283,8 +395,14 @@ function nomeResponsavel(m: MarcacaoInterpreta): string {
 
 /** Corpo dia a dia do espelho (tabela principal). */
 function corpoDias(folha: FolhaPdf): string[][] {
+  // HOTFIX 07C.8C.2 — classificação temporal de cada dia (mesmos critérios de
+  // totaisRodapeEspelho.ts: relógio America/Sao_Paulo contra o fim previsto).
+  const hoje = hojeISO_SP()
+  const agora = agoraMinutosSP()
   return folha.dias.map((d) => {
-    const marcações = d.todasMarcacoes
+    const estado = estadoDoDiaPdf(d, hoje, agora)
+
+    const marcacoes = d.todasMarcacoes
       .map((m) => {
         const tags =
           m.anulado || m.corrigida || m.origem === 'tratamento_fechamento' || m.automatico
@@ -294,25 +412,106 @@ function corpoDias(folha: FolhaPdf): string[][] {
       })
       .join(' | ')
 
-    const ocorrencias = [
-      ...(d.intervaloAutomaticoAplicado
-        ? [
-            `Intervalo automático (${d.intervaloInfo?.inicio || ''} às ${d.intervaloInfo?.retorno || ''})`,
-          ]
-        : []),
-      ...d.ocorrencias.map((o) => o.descricao),
-    ].join('; ')
+    const itensOcorrencias: string[] = []
+    if (d.intervaloAutomaticoAplicado) {
+      itensOcorrencias.push(
+        `Intervalo automático (${d.intervaloInfo?.inicio || ''} às ${d.intervaloInfo?.retorno || ''})`,
+      )
+    }
+    for (const o of d.ocorrencias) {
+      // Jornada não concluída: marcação incompleta / falta provisória não é irregularidade.
+      if (
+        (estado === 'em_andamento' || estado === 'pendente_conferencia') &&
+        (o.tipo === 'marcacao_incompleta' || o.tipo === 'ausencia')
+      ) {
+        continue
+      }
+      itensOcorrencias.push(o.descricao)
+    }
+
+    let realizado = d.realizadoFormatado || '--'
+    let diferenca = d.diferencaFormatada
+    let ocorrencias = itensOcorrencias.join('; ')
+
+    if (estado === 'futuro') {
+      // Dia futuro de trabalho: só planejamento — sem falta, atraso nem débito.
+      realizado = '—'
+      diferenca = '—'
+      ocorrencias = 'FUTURO'
+    } else if (estado === 'em_andamento') {
+      // Jornada em andamento: marcações preservadas; saldo definitivo aguarda o fim previsto.
+      diferenca = '—'
+      ocorrencias = ['EM ANDAMENTO', ...itensOcorrencias].join('; ')
+    } else if (estado === 'pendente_conferencia') {
+      // Horário previsto encerrado com marcações incompletas: não inventar marcações,
+      // não apresentar débito integral definitivo — cabe à conferência do RH.
+      diferenca = '—'
+      ocorrencias = ['PENDENTE DE CONFERÊNCIA', ...itensOcorrencias].join('; ')
+    }
 
     return [
       `${String(d.diaNumero).padStart(2, '0')}/${dataBR(d.data).slice(3)}`,
       siglaDiaSemana(d.data, d.diaSemanaLabel),
       d.previstoFormatado || '--',
-      marcações || '--',
-      d.realizadoFormatado || '--',
-      d.diferencaFormatada,
+      marcacoes || '--',
+      realizado,
+      diferenca,
       ocorrencias || 'Normal',
     ]
   })
+}
+
+/**
+ * Classificação temporal do dia para o PDF (espelha os critérios de elegibilidade
+ * de src/services/totaisRodapeEspelho.ts, que não exporta os auxiliares de estado).
+ *   - apurado: dia passado, dia atual com jornada concluída, folga ou feriado
+ *     (regras existentes preservadas; folga/feriado não geram débitos fictícios);
+ *   - futuro: dia de trabalho futuro (só planejamento);
+ *   - em_andamento: dia atual antes do fim previsto da jornada;
+ *   - pendente_conferencia: dia atual com o horário previsto encerrado e a
+ *     jornada ainda não formalmente encerrada pelas marcações.
+ */
+type EstadoDiaPdf = 'apurado' | 'futuro' | 'em_andamento' | 'pendente_conferencia'
+
+/** Limite (em minutos do dia) do fim previsto da jornada: saída prevista, ou retorno do intervalo quando o intervalo foi batido e o retorno não. */
+function limiteFimPrevistoMinutos(d: DiaEspelhoCalculado): number | null {
+  const horario = d.jornadaPrevista
+    ? getHorarioDiaJornada(d.jornadaPrevista, d.diaSemana as DiaSemanaSigla)
+    : null
+  if (!horario || !horario.ativo || !horario.hora_saida) return null
+  const validas = (d.todasMarcacoes || []).filter((m) => !m.anulado && m.tipo !== 'avulsa')
+  const bateuIntervalo = validas.some((m) => m.tipo === 'inicio_intervalo')
+  const bateuRetorno = validas.some((m) => m.tipo === 'retorno_intervalo')
+  return bateuIntervalo && !bateuRetorno && horario.hora_retorno_intervalo
+    ? timeStringToMinutes(horario.hora_retorno_intervalo)
+    : timeStringToMinutes(horario.hora_saida)
+}
+
+/** A jornada do dia está formalmente encerrada? (mesma leitura de totaisRodapeEspelho.ts) */
+function jornadaDoDiaConcluidaPdf(d: DiaEspelhoCalculado, agoraMinutos: number): boolean {
+  if (d.ehDiaFolga || d.ehFeriado) {
+    return (d.realizadoMinutos || 0) > 0
+  }
+  const limite = limiteFimPrevistoMinutos(d)
+  if (limite !== null && agoraMinutos < limite) return false
+
+  const validas = (d.todasMarcacoes || []).filter((m) => !m.anulado && m.tipo !== 'avulsa')
+  const temSaida = validas.some((m) => m.tipo === 'saida')
+  if (!temSaida) return true
+  const idxRetorno = validas.findIndex((m) => m.tipo === 'retorno_intervalo')
+  if (idxRetorno >= 0) {
+    return validas.some((m, i) => m.tipo === 'saida' && i > idxRetorno)
+  }
+  return validas.some((m, i) => m.tipo === 'saida' && i % 2 === 1)
+}
+
+function estadoDoDiaPdf(d: DiaEspelhoCalculado, hoje: string, agoraMinutos: number): EstadoDiaPdf {
+  if (d.ehDiaFolga || d.ehFeriado) return 'apurado'
+  if (d.data > hoje) return 'futuro'
+  if (d.data < hoje) return 'apurado'
+  if (jornadaDoDiaConcluidaPdf(d, agoraMinutos)) return 'apurado'
+  const limite = limiteFimPrevistoMinutos(d)
+  return limite !== null && agoraMinutos >= limite ? 'pendente_conferencia' : 'em_andamento'
 }
 
 function tagMarcacao(m: MarcacaoInterpreta): string {
@@ -365,7 +564,11 @@ function desenharTabelaDias(doc: jsPDF, folha: FolhaPdf, startY: number): number
     didParseCell: (data) => {
       if (data.section !== 'body') return
       const raw = String(data.cell.raw || '')
-      if (raw.includes('[ANULADA]')) {
+      // HOTFIX 07C.8C.2 — rótulos de estado temporal destacados em itálico cinza.
+      if (data.column.index === 6 && /FUTURO|EM ANDAMENTO|PENDENTE DE CONFERÊNCIA/.test(raw)) {
+        data.cell.styles.textColor = [110, 110, 110]
+        data.cell.styles.fontStyle = 'italic'
+      } else if (raw.includes('[ANULADA]')) {
         data.cell.styles.textColor = [110, 110, 110]
         data.cell.styles.fontStyle = 'italic'
       } else if (raw.includes('[CORR]') || raw.includes('[AJ]')) {
@@ -494,6 +697,11 @@ function desenharRodapeFolha(doc: jsPDF, startY: number): number {
   return y + 14
 }
 
+/** Linha de reidentificação das páginas de continuação (nome completo + matrícula + competência). */
+function linhaIdentificacaoFuncionario(f: Funcionario, competencia: string): string {
+  return `Colaborador: ${f.nome}   •   Matrícula: ${f.matricula || '---'}   •   Competência: ${competencia}`
+}
+
 /**
  * Renderiza UMA folha completa com a paginação rígida do documento:
  * PÁGINA 1: cabeçalho (carimbado no fim) + identificação + tabela de marcações diárias.
@@ -501,19 +709,36 @@ function desenharRodapeFolha(doc: jsPDF, startY: number): number {
  * HISTÓRICO DE AJUSTES DE PONTO + legenda + assinaturas.
  * Quantas páginas forem necessárias — sem limite artificial.
  */
-function desenharFolhaEm(doc: jsPDF, folha: FolhaPdf, competencia: string) {
+function desenharFolhaEm(
+  doc: jsPDF,
+  folha: FolhaPdf,
+  competencia: string,
+  mensagemParcial: string | null,
+) {
   const identY = desenharIdentificacao(doc, folha)
   let y = desenharTabelaDias(doc, folha, identY)
 
-  // Bloco de resumo é atômico: se não couber inteiro abaixo da tabela, vai para página nova
-  // levando a identificação do funcionário (competência já consta no cabeçalho de toda página).
-  if (y + ALTURA_BLOCO_RESUMO > limiteInferior(doc)) {
+  // Bloco de resumo é atômico (inclui a mensagem de apuração parcial, quando houver):
+  // se não couber inteiro abaixo da tabela, vai para página nova levando a
+  // identificação do funcionário (competência já consta no cabeçalho de toda página).
+  const alturaResumo = ALTURA_BLOCO_RESUMO + (mensagemParcial ? ALTURA_MENSAGEM_PARCIAL : 0)
+  if (y + alturaResumo > limiteInferior(doc)) {
     doc.addPage()
     y = desenharIdentificacao(doc, folha)
   }
-  y = garantirEspaco(doc, y, ALTURA_BLOCO_RESUMO)
+  y = garantirEspaco(doc, y, alturaResumo)
   y = desenharTituloSecao(doc, 'RESUMO DA APURAÇÃO', y)
   y = desenharTotais(doc, folha, y)
+
+  // HOTFIX 07C.8C.2 — aviso de apuração parcial (somente competência em andamento)
+  if (mensagemParcial) {
+    const width = doc.internal.pageSize.getWidth()
+    doc.setFont('helvetica', 'bold')
+    doc.setFontSize(7.5)
+    doc.setTextColor(130, 30, 30)
+    doc.text(mensagemParcial, 14, y + 2, { maxWidth: width - 28 })
+    y += ALTURA_MENSAGEM_PARCIAL
+  }
 
   // Histórico de ajustes com título próprio (só quando existirem ajustes)
   if (coletarAjustes(folha).length > 0) {
@@ -569,9 +794,18 @@ export async function gerarPdfEspelhoFuncionario(params: {
       } as ResumoEspelhoMensal),
   }
 
-  desenharFolhaEm(doc, folha, competencia)
+  // HOTFIX 07C.8C.2 — apuração parcial (só quando a competência está em andamento)
+  const parcial = mensagemApuracaoParcial(ano, mes)
 
-  desenharCabecalhoRodape(doc, titulo, competencia, empresaNome)
+  desenharFolhaEm(doc, folha, competencia, parcial)
+
+  // HOTFIX 07C.8C.2 — reidentificação nas páginas de continuação (nome completo +
+  // matrícula + competência). A folha individual começa na página 1.
+  const linhaIdent = linhaIdentificacaoFuncionario(funcionario, competencia)
+  const identPorPagina: Record<number, string> = {}
+  for (let p = 2; p <= doc.getNumberOfPages(); p++) identPorPagina[p] = linhaIdent
+
+  desenharCabecalhoRodape(doc, titulo, competencia, empresaNome, (p) => identPorPagina[p] || null)
 
   doc.save(
     `espelho_ponto_${funcionario.matricula || funcionario.id}_${ano}-${String(mes).padStart(2, '0')}.pdf`,
@@ -599,18 +833,21 @@ export async function gerarPdfEspelhoColetivo(params: {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' })
   const competencia = `${MESES[mes - 1]}/${ano}`
   const titulo = 'ESPELHO DE PONTO MENSAL — FOLHAS DO MÊS (COLETIVO)'
+  const parcial = mensagemApuracaoParcial(ano, mes)
 
+  // HOTFIX 07C.8C.2 — páginas de continuação de cada folha ganham a reidentificação
+  // do respectivo colaborador (a primeira página de cada folha já tem a tabela de identificação).
+  const identPorPagina: Record<number, string> = {}
   folhas.forEach((folha, idx) => {
     if (idx > 0) doc.addPage()
-    desenharFolhaEm(doc, folha, competencia)
+    const primeiraPaginaFolha = doc.getNumberOfPages()
+    desenharFolhaEm(doc, folha, competencia, parcial)
+    const linha = linhaIdentificacaoFuncionario(folha.funcionario, competencia)
+    for (let p = primeiraPaginaFolha + 1; p <= doc.getNumberOfPages(); p++) {
+      identPorPagina[p] = linha
+    }
   })
 
-  desenharCabecalhoRodape(doc, titulo, competencia, empresaNome)
+  desenharCabecalhoRodape(doc, titulo, competencia, empresaNome, (p) => identPorPagina[p] || null)
   return doc
-}
-
-export interface FolhaPdfColetivo {
-  funcionario: Funcionario
-  dias: DiaEspelhoCalculado[]
-  resumo: ResumoEspelhoMensal | null
 }

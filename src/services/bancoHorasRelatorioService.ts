@@ -18,7 +18,13 @@ import type {
 } from '@/types/rh'
 import { feriadosService, empresaService } from './rh'
 import pb from '@/lib/pocketbase/client'
-import { DATA_INICIO_BANCO_HORAS_PADRAO } from '@/types/rh'
+
+/**
+ * HOTFIX 07C.1 — Data oficial de início do Banco de Horas.
+ * Padrão 01/10/2026, confirmado pelo proprietário (mês de implantação do ponto
+ * foi setembro/2026; o controle oficial do banco começou em 01/10/2026).
+ */
+export const DATA_INICIO_BANCO_HORAS_PADRAO = '2026-10-01'
 
 /**
  * HOTFIX 07C.1 — DATA OFICIAL DE INÍCIO DO BANCO DE HORAS.
@@ -173,36 +179,6 @@ export function filtrarLancamentosAteDataCorte(
     const data = (l.data_referencia || '').slice(0, 10)
     return !!data && data <= dataCorteISO
   })
-}
-
-/**
- * HOTFIX 07C.1 — DATA OFICIAL DE INÍCIO DO BANCO DE HORAS.
- * Padrão 01/10/2026, confirmado pelo proprietário (mês de implantação do ponto
- * foi setembro/2026; o controle oficial do banco começou em 01/10/2026).
- */
-export const DATA_INICIO_BANCO_HORAS_PADRAO = '2026-10-01'
-
-/**
- * Lê a data oficial de início do Banco de Horas das configurações da empresa
- * (coleção `empresa`, campo `data_inicio_banco_horas`).
- * Fallback silencioso: sem registro ou sem o campo, usa o padrão 01/10/2026.
- */
-export async function getDataInicioBancoHoras(): Promise<string> {
-  try {
-    const registro = await pb.collection('empresa').getFirstListItem('')
-    const valor = (registro as unknown as Record<string, unknown>)?.data_inicio_banco_horas
-    return typeof valor === 'string' && valor ? valor.slice(0, 10) : DATA_INICIO_BANCO_HORAS_PADRAO
-  } catch {
-    return DATA_INICIO_BANCO_HORAS_PADRAO
-  }
-}
-
-/**
- * Converte a data oficial de início (AAAA-MM-DD) na competência (AAAA-MM) em que
- * a apuração automática do Banco de Horas começa. Data vazia → corte desativado.
- */
-export function competenciaInicioBancoHoras(dataInicioISO: string | null | undefined): string {
-  return dataInicioISO ? dataInicioISO.slice(0, 7) : ''
 }
 
 /**

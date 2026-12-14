@@ -155,13 +155,14 @@ export async function calcularPreviaApuracao(
   // anteriores a ela não são apuradas (nenhum débito de ausência fictício).
   const dataInicioBH = await getDataInicioBancoHoras()
   const competenciaCorte = competenciaInicioBancoHoras(dataInicioBH)
+  const competenciaAlvo = `${ano}-${String(mes).padStart(2, '0')}`
 
   for (const func of lote.funcionarios) {
     if (funcionarioId && func.id !== funcionarioId) continue
     const d = lote.dadosPorFuncionario.get(func.id)
     if (!d) continue
 
-    if (competenciaCorte && competencia < competenciaCorte) continue
+    if (competenciaCorte && competenciaAlvo < competenciaCorte) continue
 
     const calc = construirEspelhoMensal({
       ano,

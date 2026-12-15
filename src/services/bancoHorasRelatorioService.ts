@@ -216,6 +216,18 @@ export async function carregarDadosRelatorioBancoHoras(
   const endStr = `${ano}-${padMes}-${String(ultimoDia).padStart(2, '0')}`
   const competenciaAlvo = `${ano}-${padMes}`
 
+  // HOTFIX 07C.8C.3D.3 — limite EXCLUSIVO de fim de competência para campos
+  // datetime do PocketBase (gravados como "AAAA-MM-DD 00:00:00.000Z").
+  // Comparar esses campos com a data pura do último dia (`<= "AAAA-MM-11-30"`)
+  // excluía TODAS as marcações do último dia da competência (ex.: 30/11,
+  // gravado como "2026-11-30 00:00:00.000Z" > "2026-11-30"), gerando falta
+  // integral espúria e saldo acumulado divergente conforme a competência
+  // consultada. O corte exclusivo no início do dia seguinte inclui o último
+  // dia integralmente, sem depender do formato de armazenamento.
+  const proximoMesNum = mes === 12 ? 1 : mes + 1
+  const proximoMesAno = mes === 12 ? ano + 1 : ano
+  const endExclusiveStr = `${proximoMesAno}-${String(proximoMesNum).padStart(2, '0')}-01`
+
   // HOTFIX 07C.1 — data oficial de início do Banco de Horas (padrão 01/10/2026)
   const dataInicioBancoHoras = await getDataInicioBancoHoras()
   const competenciaCorteOficial = competenciaInicioBancoHoras(dataInicioBancoHoras)
@@ -227,8 +239,9 @@ export async function carregarDadosRelatorioBancoHoras(
   })
 
   // 2. Registros de horário: TODO o histórico ATÉ a data de corte (nunca dados futuros)
+  // HOTFIX 07C.8C.3D.3 — data_utc é datetime: limite exclusivo no dia seguinte à competência
   const todosRegistros = await pb.collection('registros_horario').getFullList<RegistroHorario>({
-    filter: `data_utc <= "${endStr}"`,
+    filter: `data_utc < "${endExclusiveStr} 00:00:00.000Z"`,
     sort: 'data_utc,hora_utc',
   })
 
@@ -240,14 +253,20 @@ export async function carregarDadosRelatorioBancoHoras(
   })
 
   // 4. Ausências iniciadas até a data de corte
+  // HOTFIX 07C.8C.3D.3 — data_inicio é datetime: limite exclusivo no dia seguinte
+  // (formato de armazenamento verificado no schema e nos dados reais:
+  //  "2026-11-10 00:00:00.000Z")
   const todasAusencias = await pb.collection('ausencias').getFullList<Ausencia>({
-    filter: `data_inicio <= "${endStr}"`,
+    filter: `data_inicio < "${endExclusiveStr} 00:00:00.000Z"`,
     expand: 'documentos',
   })
 
   // 5. Férias iniciadas até a data de corte
+  // HOTFIX 07C.8C.3D.3 — data_inicio é datetime: limite exclusivo no dia seguinte
+  // (formato de armazenamento verificado no schema e nos dados reais:
+  //  "2026-10-10 00:00:00.000Z")
   const todasFerias = await pb.collection('ferias').getFullList<Ferias>({
-    filter: `status != "cancelada" && data_inicio <= "${endStr}"`,
+    filter: `status != "cancelada" && data_inicio < "${endExclusiveStr} 00:00:00.000Z"`,
   })
 
   // 6. Histórico de jornadas (integral — o motor resolve a jornada vigente por data)
@@ -261,8 +280,10 @@ export async function carregarDadosRelatorioBancoHoras(
   // 7. Lançamentos persistidos em banco_horas ATÉ a data de corte (sem pagamentos
   //    futuros) e sem os automáticos de apuração, já recalculados pelo espelho
   //    (fonte lógica única — evita duplicidade).
+  // HOTFIX 07C.8C.3D.3 — data_referencia é datetime: limite exclusivo no dia seguinte
+  // (formato de armazenamento verificado no schema; antes: `<= endStr 23:59:59`)
   const lancamentosBrutos = await pb.collection('banco_horas').getFullList<BancoHorasLancamento>({
-    filter: `data_referencia <= "${endStr} 23:59:59"`,
+    filter: `data_referencia < "${endExclusiveStr} 00:00:00.000Z"`,
     sort: '-data_referencia,-created',
     expand: 'usuario_responsavel',
   })

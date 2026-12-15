@@ -733,6 +733,121 @@ export function calcularHorasRealizadas(
 }
 
 /**
+ * HOTFIX 07C.8D.1 — Hora atual no fuso America/Sao_Paulo, em minutos desde 00:00 (0–1439).
+ * Sem datas/horários fixos no código (Intl). Réplica do auxiliar homologado em
+ * totaisRodapeEspelho.ts (agoraMinutosSP), mantido interno aqui para evitar
+ * dependência circular com os serviços de tela/PDF.
+ */
+function agoraMinutosSaoPaulo(): number {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    const [h, m] = fmt
+      .format(new Date())
+      .split(':')
+      .map((v) => parseInt(v, 10))
+    return (h % 24) * 60 + m
+  } catch {
+    const d = new Date()
+    return (d.getUTCHours() * 60 + d.getUTCMinutes() + 180) % 1440
+  }
+}
+
+/**
+ * HOTFIX 07C.8D.1 — Data de hoje no fuso America/Sao_Paulo (YYYY-MM-DD), via Intl.
+ */
+function hojeISOBrasil(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date())
+  } catch {
+    return new Date().toISOString().slice(0, 10)
+  }
+}
+
+/**
+ * HOTFIX 07C.8D.1 — A jornada do dia atual está concluída?
+ *
+ * Réplica INTERNA da regra homologada no Espelho de Ponto/PDF
+ * (jornadaDoDiaConcluida em totaisRodapeEspelho.ts) — replicada aqui na origem
+ * do cálculo para NÃO criar dependência circular com os serviços de tela/PDF:
+ *   - Folga/feriado: concluído quando há qualquer batida (trabalho em folga é
+ *     apurável; folga sem batida não gera saldo);
+ *   - Dia de trabalho EM ANDAMENTO (agora < fim previsto do dia): NÃO
+ *     concluído — não gera crédito/débito definitivo. Quando o intervalo foi
+ *     batido mas o retorno ainda não, o fim efetivo do dia passa a ser o
+ *     retorno previsto do intervalo;
+ *   - Depois do fim previsto (agora >= limite): a sequência de marcações
+ *     decide — existe 'saida' válida APÓS o último 'retorno_intervalo'
+ *     ([ent, sai, ret, sai] fecha) ou 'saida' em posição ímpar sem intervalo
+ *     ([ent, sai]) => concluída; sem saída registrada => apuração provisória
+ *     do dia expirado entra como concluída.
+ */
+function jornadaDoDiaConcluidaInterna(params: {
+  jornadaVigente: Jornada | null
+  diaSigla: DiaSemanaSigla
+  ehDiaFolga: boolean
+  ehFeriado: boolean
+  minutosTrabalhados: number
+  todasMarcacoes: MarcacaoInterpreta[]
+  agoraMinutos: number
+}): boolean {
+  const {
+    jornadaVigente,
+    diaSigla,
+    ehDiaFolga,
+    ehFeriado,
+    minutosTrabalhados,
+    todasMarcacoes,
+    agoraMinutos,
+  } = params
+
+  if (ehDiaFolga || ehFeriado) {
+    return (minutosTrabalhados || 0) > 0
+  }
+
+  // 1. Guarda pelo relógio: antes do fim previsto do dia a jornada está em andamento.
+  const horario = jornadaVigente ? getHorarioDiaJornada(jornadaVigente, diaSigla) : null
+  if (horario && horario.ativo && horario.hora_saida) {
+    const validasMarcacoes = (todasMarcacoes || []).filter((m) => !m.anulado && m.tipo !== 'avulsa')
+    const bateuIntervalo = validasMarcacoes.some((m) => m.tipo === 'inicio_intervalo')
+    const bateuRetorno = validasMarcacoes.some((m) => m.tipo === 'retorno_intervalo')
+    // Intervalo batido sem retorno: o dia ainda tem o pós-intervalo pela frente.
+    const limite =
+      bateuIntervalo && !bateuRetorno && horario.hora_retorno_intervalo
+        ? timeStringToMinutes(horario.hora_retorno_intervalo)
+        : timeStringToMinutes(horario.hora_saida)
+    if (agoraMinutos < limite) return false
+  }
+
+  // 2. Relógio passou do fim previsto (ou jornada sem horário definido):
+  //    a sequência de marcações decide se a jornada foi formalmente encerrada.
+  const validas = (todasMarcacoes || []).filter((m) => !m.anulado && m.tipo !== 'avulsa')
+  const temSaida = validas.some((m) => m.tipo === 'saida')
+  if (!temSaida) {
+    // Dia expirado sem saída batida: apura provisoriamente (realizado < previsto
+    // gera o débito real do dia — mesma leitura de um dia passado sem saída).
+    return true
+  }
+  const idxRetorno = validas.findIndex((m) => m.tipo === 'retorno_intervalo')
+  if (idxRetorno >= 0) {
+    // Existe saída válida depois do retorno do intervalo => jornada encerrada.
+    return validas.some((m, i) => m.tipo === 'saida' && i > idxRetorno)
+  }
+  // Sem intervalo na sequência: [ent, sai] já é uma jornada fechada;
+  // qualquer 'saida' em posição ímpar (não é fim de intervalo) encerra.
+  return validas.some((m, i) => m.tipo === 'saida' && i % 2 === 1)
+}
+
+/**
  * Constrói o Espelho de Ponto completo de um funcionário para uma dada competência (ano/mês)
  */
 export function construirEspelhoMensal(params: {
@@ -978,6 +1093,31 @@ export function construirEspelhoMensal(params: {
 
     const marcacoesValidas = todasMarcacoes.filter((m) => !m.anulado)
 
+    // --- HOTFIX 07C.8D.1 — ELEGIBILIDADE TEMPORAL DA APURAÇÃO ---
+    // Fonte: relógio atual no fuso America/Sao_Paulo (Intl, sem datas fixas).
+    // Réplica da regra de elegibilidade já homologada no Espelho de Ponto/PDF
+    // (totaisRodapeEspelho.ts), aplicada aqui na ORIGEM do cálculo:
+    //   - Dia FUTURO (data > hoje): NUNCA apurável — nenhum crédito/débito
+    //     definitivo (horasBancoCreditoMinutos = 0, horasBancoDebitoMinutos = 0);
+    //   - Dia ATUAL com jornada EM ANDAMENTO: marcações e ocorrências legítimas
+    //     (atraso, variação, marcação incompleta) permanecem visíveis, mas sem
+    //     crédito/débito definitivo e sem falta integral;
+    //   - Jornada CONCLUÍDA (hoje) e dias PASSADOS: regras existentes normais.
+    const hojeStr = hojeISOBrasil()
+    const agoraMinutos = agoraMinutosSaoPaulo()
+    const diaApuravel =
+      dataStr <= hojeStr &&
+      (dataStr < hojeStr ||
+        jornadaDoDiaConcluidaInterna({
+          jornadaVigente,
+          diaSigla,
+          ehDiaFolga,
+          ehFeriado,
+          minutosTrabalhados,
+          todasMarcacoes,
+          agoraMinutos,
+        }))
+
     // 1. Tolerância de 10 minutos na entrada (Regra 3)
     // Se o funcionário tem horário de entrada previsto e realizou marcações válidas:
     if (!ehDiaFolga && !ehFeriado && horaEntradaPrevista && marcacoesValidas.length > 0) {
@@ -1002,7 +1142,11 @@ export function construirEspelhoMensal(params: {
             severidade: diferencaEntrada > 30 ? 'alerta' : 'atencao',
             minutos: diferencaEntrada,
           })
-          horasBancoDebitoMinutos += diferencaEntrada
+          // HOTFIX 07C.8D.1: o atraso permanece como OCORRÊNCIA visível;
+          // o débito definitivo só é gerado em dia/jornada apurável.
+          if (diaApuravel) {
+            horasBancoDebitoMinutos += diferencaEntrada
+          }
         }
       }
     }
@@ -1098,8 +1242,14 @@ export function construirEspelhoMensal(params: {
     }
 
     if (variacoesDebitoMinutos > 0) {
-      horasBancoDebitoMinutos += variacoesDebitoMinutos
-      totalVariacoesDebitoMinutos += variacoesDebitoMinutos
+      // HOTFIX 07C.8D.1: as ocorrências de variação seguem visíveis; o débito
+      // definitivo só é gerado em dia/jornada apurável.
+      if (diaApuravel) {
+        horasBancoDebitoMinutos += variacoesDebitoMinutos
+        totalVariacoesDebitoMinutos += variacoesDebitoMinutos
+      } else {
+        variacoesDebitoMinutos = 0
+      }
       totalOcorrencias += ocorrenciasVariacaoCount
     }
 
@@ -1114,11 +1264,11 @@ export function construirEspelhoMensal(params: {
     let horasBancoCreditoPosSaidaMinutos = 0
     let horasBancoCreditoAntecipacaoMinutos = 0
 
-    if (ehFeriado && minutosTrabalhados > 0) {
+    if (diaApuravel && ehFeriado && minutosTrabalhados > 0) {
       horasBancoCreditoMinutos = minutosTrabalhados
-    } else if (ehDiaFolga && minutosTrabalhados > 0) {
+    } else if (diaApuravel && ehDiaFolga && minutosTrabalhados > 0) {
       horasBancoCreditoMinutos = minutosTrabalhados
-    } else if (!ehDiaFolga && !ehFeriado && marcacoesValidas.length >= 2) {
+    } else if (diaApuravel && !ehDiaFolga && !ehFeriado && marcacoesValidas.length >= 2) {
       const minEntradaPrev = timeStringToMinutes(horaEntradaPrevista)
       let minSaidaPrev = timeStringToMinutes(horaSaidaPrevista)
 
@@ -1183,7 +1333,7 @@ export function construirEspelhoMensal(params: {
         // apenas se o saldo do dia for estritamente positivo
         horasBancoCreditoMinutos = diferencaMinutos
       }
-    } else if (diferencaMinutos > 0) {
+    } else if (diaApuravel && diferencaMinutos > 0) {
       horasBancoCreditoMinutos = diferencaMinutos
     }
 
@@ -1199,22 +1349,15 @@ export function construirEspelhoMensal(params: {
     }
 
     // Se é dia de trabalho, sem ausência/férias e sem nenhuma batida:
-    const hojeStr = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'America/Sao_Paulo',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date())
-
-    const ehPassado = dataStr <= hojeStr
-
+    // HOTFIX 07C.8D.1: falta integral apenas em dia/jornada APURÁVEL —
+    // dia futuro e dia atual em andamento ficam sem débito definitivo.
     if (
       !ehDiaFolga &&
       !ehFeriado &&
       marcacoesValidas.length === 0 &&
       !feriasMatch &&
       !ausenciaMatch &&
-      ehPassado
+      diaApuravel
     ) {
       totalOcorrencias++
       ocorrencias.push({

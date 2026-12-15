@@ -11,13 +11,15 @@ import {
   feriadosService,
   empresaService,
 } from '@/services/rh'
-import type { Funcionario, FechamentoFolha, Feriado, Empresa } from '@/types/rh'
+import type { Funcionario, FechamentoFolha, Feriado, Empresa, DiaSemanaSigla } from '@/types/rh'
 import {
   construirEspelhoMensal,
   DiaEspelhoCalculado,
   ResumoEspelhoMensal,
   minutesToHoursText,
   getSPTimeFromUtc,
+  getHorarioDiaJornada,
+  timeStringToMinutes,
 } from '@/lib/calculoHoras'
 import { resumirTotaisRodape } from '@/services/totaisRodapeEspelho'
 import { converterHoraUtcParaSP } from '@/lib/fusoHorario'
@@ -81,6 +83,139 @@ const MESES = [
   'Dezembro',
 ]
 
+/* =====================================================================================
+ * HOTFIX 07C.8B — Classificação temporal do dia e apuração parcial EM TELA,
+ * espelhando EXATAMENTE o PDF homologado (estadoDoDiaPdf em
+ * src/services/pdfEspelhoPonto.ts) e os critérios de elegibilidade de
+ * src/services/totaisRodapeEspelho.ts (cujos auxiliares não são exportados).
+ * Os totalizadores da tela passam a vir de resumirTotaisRodape — a MESMA fonte
+ * do PDF — não dos agregados mensais do motor. Nenhum cálculo é alterado aqui:
+ * é apenas leitura dos dias já calculados por construirEspelhoMensal.
+ * ===================================================================================== */
+
+type EstadoDiaTela = 'apurado' | 'futuro' | 'em_andamento' | 'pendente_conferencia'
+
+/** Mensagem exata de apuração parcial (mesma do PDF homologado, 07C.8C.2). */
+const MSG_APURACAO_PARCIAL =
+  'APURAÇÃO PARCIAL — DIAS FUTUROS E JORNADAS EM ANDAMENTO NÃO CONTABILIZADOS NO SALDO.'
+
+/** Data de hoje no fuso America/Sao_Paulo (YYYY-MM-DD). */
+function hojeISO_SP(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date())
+  } catch {
+    return new Date().toISOString().slice(0, 10)
+  }
+}
+
+/** Hora atual no fuso America/Sao_Paulo, em minutos desde 00:00 (0–1439). */
+function agoraMinutosSP(): number {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    const [h, m] = fmt
+      .format(new Date())
+      .split(':')
+      .map((v) => parseInt(v, 10))
+    return (h % 24) * 60 + m
+  } catch {
+    const d = new Date()
+    return (d.getUTCHours() * 60 + d.getUTCMinutes() + 180) % 1440
+  }
+}
+
+/** Data atual (America/Sao_Paulo) em DD/MM/AAAA — referência da apuração parcial. */
+function hojeBRReferencia(): string {
+  const [a, m, d] = hojeISO_SP().split('-')
+  return `${d}/${m}/${a}`
+}
+
+/** A competência está em andamento (mês atual ou futuro)? Encerradas não recebem o aviso. */
+function competenciaEmAndamento(ano: number, mes: number): boolean {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+    }).format(new Date())
+    const [aAtual, mesAtual] = parts.split('-').map((v) => parseInt(v, 10))
+    return ano > aAtual || (ano === aAtual && mes >= mesAtual)
+  } catch {
+    const d = new Date()
+    return ano > d.getFullYear() || (ano === d.getFullYear() && mes >= d.getMonth() + 1)
+  }
+}
+
+/** Mensagem de apuração parcial da competência, ou null quando encerrada. */
+function mensagemApuracaoParcial(ano: number, mes: number): string | null {
+  if (!competenciaEmAndamento(ano, mes)) return null
+  return `${MSG_APURACAO_PARCIAL} Data de referência: ${hojeBRReferencia()}.`
+}
+
+/** Carga em "HHhMM", com sinal quando negativo (mesma leitura dos totalizadores do PDF). */
+function formatarCargaCurta(minutos: number): string {
+  const sinal = minutos < 0 ? '-' : ''
+  const abs = Math.abs(minutos)
+  const h = Math.floor(abs / 60)
+  const m = abs % 60
+  return `${sinal}${String(h).padStart(2, '0')}h${String(m).padStart(2, '0')}`
+}
+
+/** Limite (minutos do dia) do fim previsto: saída prevista, ou retorno do intervalo quando o intervalo foi batido e o retorno não. */
+function limiteFimPrevistoMinutosTela(d: DiaEspelhoCalculado): number | null {
+  const horario = d.jornadaPrevista
+    ? getHorarioDiaJornada(d.jornadaPrevista, d.diaSemana as DiaSemanaSigla)
+    : null
+  if (!horario || !horario.ativo || !horario.hora_saida) return null
+  const validas = (d.todasMarcacoes || []).filter((m) => !m.anulado && m.tipo !== 'avulsa')
+  const bateuIntervalo = validas.some((m) => m.tipo === 'inicio_intervalo')
+  const bateuRetorno = validas.some((m) => m.tipo === 'retorno_intervalo')
+  return bateuIntervalo && !bateuRetorno && horario.hora_retorno_intervalo
+    ? timeStringToMinutes(horario.hora_retorno_intervalo)
+    : timeStringToMinutes(horario.hora_saida)
+}
+
+/** A jornada do dia está formalmente encerrada? (mesma leitura do PDF e de totaisRodapeEspelho.ts) */
+function jornadaDoDiaConcluidaTela(d: DiaEspelhoCalculado, agoraMinutos: number): boolean {
+  if (d.ehDiaFolga || d.ehFeriado) {
+    return (d.realizadoMinutos || 0) > 0
+  }
+  const limite = limiteFimPrevistoMinutosTela(d)
+  if (limite !== null && agoraMinutos < limite) return false
+
+  const validas = (d.todasMarcacoes || []).filter((m) => !m.anulado && m.tipo !== 'avulsa')
+  const temSaida = validas.some((m) => m.tipo === 'saida')
+  if (!temSaida) return true
+  const idxRetorno = validas.findIndex((m) => m.tipo === 'retorno_intervalo')
+  if (idxRetorno >= 0) {
+    return validas.some((m, i) => m.tipo === 'saida' && i > idxRetorno)
+  }
+  return validas.some((m, i) => m.tipo === 'saida' && i % 2 === 1)
+}
+
+/** Classificação temporal do dia (espelha estadoDoDiaPdf do PDF homologado). */
+function estadoDoDiaTela(
+  d: DiaEspelhoCalculado,
+  hoje: string,
+  agoraMinutos: number,
+): EstadoDiaTela {
+  if (d.ehDiaFolga || d.ehFeriado) return 'apurado'
+  if (d.data > hoje) return 'futuro'
+  if (d.data < hoje) return 'apurado'
+  if (jornadaDoDiaConcluidaTela(d, agoraMinutos)) return 'apurado'
+  const limite = limiteFimPrevistoMinutosTela(d)
+  return limite !== null && agoraMinutos >= limite ? 'pendente_conferencia' : 'em_andamento'
+}
+
 interface FolhaFuncionarioLote {
   funcionario: Funcionario
   dias: DiaEspelhoCalculado[]
@@ -114,6 +249,13 @@ export default function EspelhoPonto() {
     () => resumirTotaisRodape(diasEspelho, resumo),
     [diasEspelho, resumo],
   )
+
+  // HOTFIX 07C.8B — referência temporal da apuração em tela (mesmos critérios do PDF
+  // homologado): hoje e agora no fuso America/Sao_Paulo; aviso exibido apenas quando
+  // a competência está em andamento.
+  const hojeApuracao = hojeISO_SP()
+  const agoraApuracao = agoraMinutosSP()
+  const avisoApuracaoParcial = mensagemApuracaoParcial(ano, mes)
 
   // Estado para impressão em lote (Folhas do mês de todos os funcionários ativos)
   const [modoImpressaoLote, setModoImpressaoLote] = useState(false)
@@ -339,9 +481,13 @@ export default function EspelhoPonto() {
       rows.push([])
       rows.push(['RESUMO DA COMPETÊNCIA'])
       rows.push(['Total de Dias Trabalhados:', String(resumo.totalDiasTrabalhados)])
-      rows.push(['Total Previsto:', minutesToHoursText(resumo.previstoTotalMinutos)])
-      rows.push(['Total Realizado:', minutesToHoursText(resumo.realizadoTotalMinutos)])
-      rows.push(['Saldo do Mês:', minutesToHoursText(resumo.saldoTotalMinutos)])
+      rows.push([
+        'Previsão Mensal Completa:',
+        formatarCargaCurta(totaisRodape.previstoMensalMinutos),
+      ])
+      rows.push(['Previstas no Período Apurado:', formatarCargaCurta(totaisRodape.previstoMinutos)])
+      rows.push(['Total Realizado:', formatarCargaCurta(totaisRodape.realizadoMinutos)])
+      rows.push(['Diferença Bruta:', formatarCargaCurta(totaisRodape.saldoLiquidoMinutos)])
       rows.push(['Horas Extras:', minutesToHoursText(resumo.horasExtrasMinutos)])
       rows.push(['Horas Faltas:', minutesToHoursText(resumo.horasFaltasMinutos)])
     }
@@ -1015,7 +1161,7 @@ export default function EspelhoPonto() {
 
       {/* Summary Cards (Ocultos na impressão em lote pois cada folha impressa tem seus próprios totais) */}
       {resumo && !modoImpressaoLote && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
           <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
             <span className="text-[11px] font-semibold text-slate-500 uppercase block">
               Dias Trabalhados
@@ -1030,10 +1176,25 @@ export default function EspelhoPonto() {
 
           <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
             <span className="text-[11px] font-semibold text-slate-500 uppercase block">
-              Horas Previstas
+              Previsão Mensal Completa
             </span>
-            <p className="text-xl font-bold font-mono text-slate-800 mt-0.5">
-              {minutesToHoursText(resumo.previstoTotalMinutos)}
+            <p
+              className="text-xl font-bold font-mono text-slate-800 mt-0.5"
+              title="Carga prevista do mês inteiro (planejamento)"
+            >
+              {formatarCargaCurta(totaisRodape.previstoMensalMinutos)}
+            </p>
+          </div>
+
+          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
+            <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+              Previstas no Período Apurado
+            </span>
+            <p
+              className="text-xl font-bold font-mono text-slate-800 mt-0.5"
+              title="Carga prevista dos dias efetivamente apurados (dias futuros e jornada em andamento não contabilizam)"
+            >
+              {formatarCargaCurta(totaisRodape.previstoMinutos)}
             </p>
           </div>
 
@@ -1042,7 +1203,7 @@ export default function EspelhoPonto() {
               Horas Realizadas
             </span>
             <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
-              {minutesToHoursText(resumo.realizadoTotalMinutos)}
+              {formatarCargaCurta(totaisRodape.realizadoMinutos)}
             </p>
           </div>
 
@@ -1052,23 +1213,26 @@ export default function EspelhoPonto() {
             </span>
             <p
               className="text-xl font-bold font-mono text-amber-700 mt-0.5"
-              title="Horas trabalhadas após a saída prevista (ou em folgas)"
+              title="Crédito do período apurado: só existe quando a diferença bruta é positiva (mesmo critério do PDF)"
             >
-              +{minutesToHoursText(resumo.totalBancoCreditoMinutos)}
+              {totaisRodape.creditoMesMinutos > 0
+                ? `+${formatarCargaCurta(totaisRodape.creditoMesMinutos)}`
+                : '—'}
             </p>
           </div>
 
           <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-emerald-700 uppercase block">
-              Saldo do Mês
+            <span className="text-[11px] font-semibold text-slate-700 uppercase block">
+              Diferença Bruta
             </span>
             <p
               className={`text-xl font-bold font-mono mt-0.5 ${
-                resumo.saldoTotalMinutos >= 0 ? 'text-emerald-700' : 'text-red-600'
+                totaisRodape.saldoLiquidoMinutos >= 0 ? 'text-emerald-700' : 'text-red-600'
               }`}
+              title="Realizado − Previsto no período apurado (não representa o saldo oficial do Banco de Horas)"
             >
-              {resumo.saldoTotalMinutos >= 0 ? '+' : ''}
-              {minutesToHoursText(resumo.saldoTotalMinutos)}
+              {totaisRodape.saldoLiquidoMinutos > 0 ? '+' : ''}
+              {formatarCargaCurta(totaisRodape.saldoLiquidoMinutos)}
             </p>
           </div>
 
@@ -1085,6 +1249,16 @@ export default function EspelhoPonto() {
               )}
             </p>
           </div>
+        </div>
+      )}
+
+      {/* HOTFIX 07C.8B — Aviso de apuração parcial (mesma mensagem do PDF homologado) */}
+      {avisoApuracaoParcial && !modoImpressaoLote && (
+        <div className="p-3.5 bg-sky-50 border border-sky-300 rounded-xl text-xs text-sky-950 flex items-start gap-3 print:hidden">
+          <Clock className="w-5 h-5 text-sky-600 shrink-0 mt-0.5" />
+          <p>
+            <strong>Apuração Parcial:</strong> {avisoApuracaoParcial}
+          </p>
         </div>
       )}
 
@@ -1138,6 +1312,21 @@ export default function EspelhoPonto() {
                     (o) => o.tipo === 'marcacao_incompleta',
                   )
 
+                  // HOTFIX 07C.8B — mesma classificação temporal do PDF homologado
+                  // (estadoDoDiaPdf): FUTURO / EM ANDAMENTO / PENDENTE DE CONFERÊNCIA
+                  // não geram débitos fictícios; marcações e ocorrências legítimas
+                  // (atestados, feriados, ajustes) permanecem visíveis.
+                  const estadoDia = estadoDoDiaTela(dia, hojeApuracao, agoraApuracao)
+                  const diaNaoApurado = estadoDia !== 'apurado'
+                  const ocorrenciasVisiveis =
+                    estadoDia === 'futuro'
+                      ? []
+                      : diaNaoApurado
+                        ? dia.ocorrencias.filter(
+                            (o) => o.tipo !== 'marcacao_incompleta' && o.tipo !== 'ausencia',
+                          )
+                        : dia.ocorrencias
+
                   return (
                     <tr
                       key={dia.data}
@@ -1147,7 +1336,7 @@ export default function EspelhoPonto() {
                           : dia.ehDiaFolga
                             ? 'bg-slate-50/40 text-slate-500'
                             : ''
-                      } ${temIncompleto ? 'bg-amber-50/20' : ''}`}
+                      } ${temIncompleto && !diaNaoApurado ? 'bg-amber-50/20' : ''}`}
                     >
                       {/* Data e Dia da Semana */}
                       <td className="py-2 px-2 whitespace-nowrap">
@@ -1318,7 +1507,13 @@ export default function EspelhoPonto() {
 
                       {/* Horas Trabalhadas */}
                       <td className="py-2 px-2 text-right font-mono font-semibold text-slate-800 text-[11px] whitespace-nowrap">
-                        {dia.realizadoFormatado !== '00:00' ? dia.realizadoFormatado : '--'}
+                        {estadoDia === 'futuro' ? (
+                          <span className="text-slate-400 italic">—</span>
+                        ) : dia.realizadoFormatado !== '00:00' ? (
+                          dia.realizadoFormatado
+                        ) : (
+                          '--'
+                        )}
                       </td>
 
                       {/* Banco de Horas (Crédito pós-saída prevista e antecipação >= 30min) */}
@@ -1358,7 +1553,14 @@ export default function EspelhoPonto() {
 
                       {/* Diferença */}
                       <td className="py-2 px-2 text-right font-mono font-semibold text-[11px] whitespace-nowrap">
-                        {dia.diferencaMinutos > 0 ? (
+                        {diaNaoApurado ? (
+                          <span
+                            className="text-slate-400 italic"
+                            title="Não contabilizado no saldo (apuração parcial)"
+                          >
+                            —
+                          </span>
+                        ) : dia.diferencaMinutos > 0 ? (
                           <span className="text-emerald-600">+{dia.diferencaFormatada}</span>
                         ) : dia.diferencaMinutos < 0 && !dia.ehDiaFolga ? (
                           <span className="text-slate-500">{dia.diferencaFormatada}</span>
@@ -1369,11 +1571,23 @@ export default function EspelhoPonto() {
 
                       {/* Ocorrências e Atestados */}
                       <td className="py-2 px-2">
-                        {dia.ocorrencias.length === 0 ? (
+                        {ocorrenciasVisiveis.length === 0 && !diaNaoApurado ? (
                           <span className="text-slate-300 text-[11px]">—</span>
                         ) : (
                           <div className="space-y-0.5">
-                            {dia.ocorrencias.map((o, idx) => {
+                            {diaNaoApurado && (
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-semibold italic inline-flex items-center bg-slate-100 text-slate-500 border border-slate-200"
+                                title="Estado temporal do dia — não contabilizado no saldo (mesma classificação do PDF)"
+                              >
+                                {estadoDia === 'futuro'
+                                  ? 'FUTURO'
+                                  : estadoDia === 'em_andamento'
+                                    ? 'EM ANDAMENTO'
+                                    : 'PENDENTE DE CONFERÊNCIA'}
+                              </span>
+                            )}
+                            {ocorrenciasVisiveis.map((o, idx) => {
                               const ehAtestado = o.tipo === 'atestado'
                               const ehIncompleto = o.tipo === 'marcacao_incompleta'
                               return (
@@ -1546,7 +1760,7 @@ export default function EspelhoPonto() {
                   </strong>
                 </p>
                 <p>
-                  Saldo Líquido da Competência:{' '}
+                  Diferença Bruta:{' '}
                   <strong className="font-mono">
                     {totaisRodape.saldoLiquidoMinutos >= 0 ? '+' : ''}
                     {minutesToHoursText(totaisRodape.saldoLiquidoMinutos)}
@@ -1686,9 +1900,31 @@ export default function EspelhoPonto() {
                         })
                         .join('  ')
 
+                      // HOTFIX 07C.8B — mesma classificação temporal do PDF homologado
+                      // (FUTURO / EM ANDAMENTO / PENDENTE DE CONFERÊNCIA) também na
+                      // folha de impressão em lote, sem débitos fictícios.
+                      const estadoDiaLote = estadoDoDiaTela(d, hojeApuracao, agoraApuracao)
+                      const diaNaoApuradoLote = estadoDiaLote !== 'apurado'
                       const ocorrenciasStr = [
                         ...(d.ehFeriado ? [`Feriado: ${d.feriadoDescricao || 'Feriado'}`] : []),
-                        ...d.ocorrencias.map((o) => o.descricao),
+                        ...(diaNaoApuradoLote
+                          ? [
+                              estadoDiaLote === 'futuro'
+                                ? 'FUTURO'
+                                : estadoDiaLote === 'em_andamento'
+                                  ? 'EM ANDAMENTO'
+                                  : 'PENDENTE DE CONFERÊNCIA',
+                            ]
+                          : []),
+                        ...d.ocorrencias
+                          .filter(
+                            (o) =>
+                              !(
+                                diaNaoApuradoLote &&
+                                (o.tipo === 'marcacao_incompleta' || o.tipo === 'ausencia')
+                              ),
+                          )
+                          .map((o) => o.descricao),
                       ].join('; ')
 
                       return (
@@ -1712,7 +1948,13 @@ export default function EspelhoPonto() {
                             {batidasStr || <span className="text-slate-400 italic">--</span>}
                           </td>
                           <td className="py-0.5 px-1 text-right font-mono font-semibold">
-                            {d.realizadoFormatado !== '00:00' ? d.realizadoFormatado : '--'}
+                            {estadoDiaLote === 'futuro' ? (
+                              <span className="italic">—</span>
+                            ) : d.realizadoFormatado !== '00:00' ? (
+                              d.realizadoFormatado
+                            ) : (
+                              '--'
+                            )}
                           </td>
                           <td className="py-0.5 px-1 text-right font-mono">
                             {d.horasBancoCreditoMinutos > 0 ? (
@@ -1722,11 +1964,17 @@ export default function EspelhoPonto() {
                             )}
                           </td>
                           <td className="py-0.5 px-1 text-right font-mono font-semibold">
-                            {d.diferencaMinutos > 0
-                              ? `+${d.diferencaFormatada}`
-                              : d.diferencaMinutos < 0 && !d.ehDiaFolga
-                                ? d.diferencaFormatada
-                                : '00:00'}
+                            {diaNaoApuradoLote ? (
+                              <span className="italic" title="Não contabilizado no saldo">
+                                —
+                              </span>
+                            ) : d.diferencaMinutos > 0 ? (
+                              `+${d.diferencaFormatada}`
+                            ) : d.diferencaMinutos < 0 && !d.ehDiaFolga ? (
+                              d.diferencaFormatada
+                            ) : (
+                              '00:00'
+                            )}
                           </td>
                           <td className="py-0.5 px-1 text-[9px] text-slate-700 truncate max-w-[160px]">
                             {ocorrenciasStr || <span className="text-slate-300">—</span>}
@@ -1773,7 +2021,7 @@ export default function EspelhoPonto() {
                             </strong>
                           </p>
                           <p className="text-xs">
-                            Saldo Líquido do Mês:{' '}
+                            Diferença Bruta:{' '}
                             <strong className="font-mono font-bold">
                               {tot.saldoLiquidoMinutos >= 0 ? '+' : ''}
                               {minutesToHoursText(tot.saldoLiquidoMinutos)}

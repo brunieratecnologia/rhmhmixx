@@ -26,10 +26,29 @@
  *   - Horas Realizadas = soma do realizado dos dias elegíveis
  *     (d.realizadoMinutos);
  *   - Saldo Líquido = Horas Realizadas − Horas Previstas do período apurado;
- *   - Crédito do Mês existe apenas quando o saldo é positivo (saldo negativo não gera crédito).
+ *   - Crédito/Débito do Mês (Banco de Horas) = soma dos MOVIMENTOS AUTOMÁTICOS
+ *     de jornada dos dias elegíveis (campos diários horasBancoCreditoMinutos /
+ *     horasBancoDebitoMinutos já calculados pelo motor, com as tolerâncias
+ *     aplicadas) — um mês pode ter crédito E débito ao mesmo tempo,
+ *     independentemente do sinal da diferença bruta;
+ *   - Saldo dos movimentos automáticos do mês = Crédito − Débito. NÃO confundir
+ *     com o saldo final do extrato (que inclui pagamentos, compensações,
+ *     ajustes manuais e estornos) — o acumulado NÃO é calculado aqui.
+ *
+ * Convenção de sinais do motor: os campos diários horasBancoCreditoMinutos e
+ * horasBancoDebitoMinutos são MAGNITUDES ≥ 0 (o sinal é de EXIBIÇÃO — crédito
+ * mostrado como +, débito mostrado como −, cf. horasBancoCreditoFormatado /
+ * horasBancoDebitoFormatado no motor). Os totais abaixo preservam essa
+ * convenção: creditoMesMinutos e debitoMesMinutos são sempre ≥ 0; o sinal só
+ * aparece em saldoBancoMesMinutos (crédito − débito, pode ser negativo).
  *
  * O motor de cálculo (construirEspelhoMensal) NÃO é alterado — aqui é só leitura
  * dos dias já calculados.
+ *
+ * HOTFIX 07C.8C.3C — creditoMesMinutos deixa de ser derivado da diferença
+ * bruta (que suprimia o crédito quando o saldo do período era negativo) e
+ * passa a somar os campos diários do motor nos dias elegíveis; novos campos
+ * debitoMesMinutos e saldoBancoMesMinutos.
  */
 import type { DiaEspelhoCalculado } from '@/lib/calculoHoras'
 import { getHorarioDiaJornada, timeStringToMinutes } from '@/lib/calculoHoras'
@@ -46,8 +65,25 @@ export interface TotaisRodape {
   realizadoMinutos: number
   /** Saldo líquido = realizado − previsto do período apurado. */
   saldoLiquidoMinutos: number
-  /** Crédito do mês: só existe com saldo positivo; 0 quando o saldo é negativo ou zero. */
+  /**
+   * HOTFIX 07C.8C.3C — Crédito do mês (Banco de Horas): soma dos
+   * MOVIMENTOS AUTOMÁTICOS de jornada (horasBancoCreditoMinutos) dos dias
+   * elegíveis, como magnitude ≥ 0. Independente do sinal da diferença bruta.
+   * NÃO inclui pagamentos, compensações, ajustes manuais ou estornos.
+   */
   creditoMesMinutos: number
+  /**
+   * HOTFIX 07C.8C.3C — Débito do mês (Banco de Horas): soma dos
+   * MOVIMENTOS AUTOMÁTICOS de jornada (horasBancoDebitoMinutos) dos dias
+   * elegíveis, como magnitude ≥ 0 (exibido com sinal −).
+   */
+  debitoMesMinutos: number
+  /**
+   * HOTFIX 07C.8C.3C — Saldo dos movimentos automáticos de jornada do mês:
+   * creditoMesMinutos − debitoMesMinutos (pode ser negativo). NÃO é o saldo
+   * final/acumulado do extrato do Banco de Horas.
+   */
+  saldoBancoMesMinutos: number
   /** HOTFIX 07C.8A — Previsão mensal completa do mês (planejamento, todos os dias). */
   previstoMensalMinutos: number
   /** HOTFIX 07C.8A — Realizado total do mês (todos os dias com batidas). */
@@ -169,6 +205,8 @@ export function resumirTotaisRodape(
 ): TotaisRodape {
   let previstoMinutos = 0
   let realizadoMinutos = 0
+  let creditoMesMinutos = 0
+  let debitoMesMinutos = 0
   let previstoMensalMinutos = 0
   let realizadoMensalMinutos = 0
   if (dias.length > 0) {
@@ -180,6 +218,11 @@ export function resumirTotaisRodape(
       if (!diaElegivel(d, hoje, agora)) continue
       previstoMinutos += d.previstoMinutos || 0
       realizadoMinutos += d.realizadoMinutos || 0
+      // Campos diários do motor (magnitudes ≥ 0, tolerâncias já aplicadas):
+      // apenas soma — a proteção de dias futuros/jornada em andamento já
+      // garante 0/0 nesses dias.
+      creditoMesMinutos += d.horasBancoCreditoMinutos || 0
+      debitoMesMinutos += d.horasBancoDebitoMinutos || 0
     }
   } else if (fallback) {
     previstoMinutos = fallback.previstoTotalMinutos || 0
@@ -188,12 +231,14 @@ export function resumirTotaisRodape(
     realizadoMensalMinutos = realizadoMinutos
   }
   const saldoLiquidoMinutos = realizadoMinutos - previstoMinutos
-  const creditoMesMinutos = saldoLiquidoMinutos > 0 ? saldoLiquidoMinutos : 0
+  const saldoBancoMesMinutos = creditoMesMinutos - debitoMesMinutos
   return {
     previstoMinutos,
     realizadoMinutos,
     saldoLiquidoMinutos,
     creditoMesMinutos,
+    debitoMesMinutos,
+    saldoBancoMesMinutos,
     previstoMensalMinutos,
     realizadoMensalMinutos,
   }

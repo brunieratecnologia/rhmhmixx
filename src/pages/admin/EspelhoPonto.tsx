@@ -22,6 +22,7 @@ import {
   timeStringToMinutes,
 } from '@/lib/calculoHoras'
 import { resumirTotaisRodape } from '@/services/totaisRodapeEspelho'
+import { carregarDadosRelatorioBancoHoras } from '@/services/bancoHorasRelatorioService'
 import { converterHoraUtcParaSP } from '@/lib/fusoHorario'
 import { executarTestesIntervaloAutomatico } from '@/lib/calculoHoras.test'
 import { formatBRDate } from '@/lib/formatters'
@@ -170,6 +171,25 @@ function formatarCargaCurta(minutos: number): string {
   return `${sinal}${String(h).padStart(2, '0')}h${String(m).padStart(2, '0')}`
 }
 
+/**
+ * HOTFIX 07C.8C.3D — Valor com sinal de exibição: positivo "+HHhMM", negativo
+ * "-HHhMM" e ZERO como "00h00" neutro (nunca traço para saldo zerado).
+ */
+function formatarValorComSinal(minutos: number): string {
+  if (minutos === 0) return '00h00'
+  return minutos > 0 ? `+${formatarCargaCurta(minutos)}` : formatarCargaCurta(minutos)
+}
+
+/**
+ * HOTFIX 07C.8C.3D — Cor por sinal: positivo verde, negativo vermelho, zero
+ * neutro (compatível com temas claro e escuro).
+ */
+function classeCorPorSinal(minutos: number): string {
+  if (minutos > 0) return 'text-emerald-700'
+  if (minutos < 0) return 'text-red-600'
+  return 'text-slate-500'
+}
+
 /** Limite (minutos do dia) do fim previsto: saída prevista, ou retorno do intervalo quando o intervalo foi batido e o retorno não. */
 function limiteFimPrevistoMinutosTela(d: DiaEspelhoCalculado): number | null {
   const horario = d.jornadaPrevista
@@ -249,6 +269,39 @@ export default function EspelhoPonto() {
     () => resumirTotaisRodape(diasEspelho, resumo),
     [diasEspelho, resumo],
   )
+
+  // HOTFIX 07C.8C.3D — Saldo ACUMULADO do Banco de Horas até a competência
+  // selecionada: reutiliza a MESMA FONTE do extrato oficial
+  // (carregarDadosRelatorioBancoHoras → FuncionarioBancoHorasResumo.saldoTotalMinutos,
+  // o mesmo valor exibido na tela do extrato — inclui pagamentos, compensações,
+  // ajustes e estornos). Nenhum cálculo próprio é feito aqui.
+  const [saldoAcumuladoBh, setSaldoAcumuladoBh] = useState<{
+    estado: 'carregando' | 'ok' | 'indisponivel'
+    minutos: number | null
+  }>({ estado: 'carregando', minutos: null })
+
+  useEffect(() => {
+    if (!selectedFuncId || modoImpressaoLote) return
+    let cancelado = false
+    setSaldoAcumuladoBh({ estado: 'carregando', minutos: null })
+    carregarDadosRelatorioBancoHoras(ano, mes)
+      .then((rel) => {
+        if (cancelado) return
+        const resumoFunc = rel.funcionarios.find((f) => f.funcionario.id === selectedFuncId)
+        if (resumoFunc) {
+          setSaldoAcumuladoBh({ estado: 'ok', minutos: resumoFunc.saldoTotalMinutos })
+        } else {
+          setSaldoAcumuladoBh({ estado: 'indisponivel', minutos: null })
+        }
+      })
+      .catch((err) => {
+        console.error('Erro ao carregar saldo acumulado do Banco de Horas:', err)
+        if (!cancelado) setSaldoAcumuladoBh({ estado: 'indisponivel', minutos: null })
+      })
+    return () => {
+      cancelado = true
+    }
+  }, [selectedFuncId, ano, mes])
 
   // HOTFIX 07C.8B — referência temporal da apuração em tela (mesmos critérios do PDF
   // homologado): hoje e agora no fuso America/Sao_Paulo; aviso exibido apenas quando
@@ -1159,96 +1212,176 @@ export default function EspelhoPonto() {
         </div>
       )}
 
-      {/* Summary Cards (Ocultos na impressão em lote pois cada folha impressa tem seus próprios totais) */}
+      {/* HOTFIX 07C.8C.3D — Indicadores em dois grupos (Controle de Jornada / Banco de
+          Horas). Ocultos na impressão em lote: cada folha impressa tem seus próprios
+          totais. Fontes: resumirTotaisRodape (totaisRodape) para o Grupo 1 e os
+          movimentos automáticos do mês (creditoMesMinutos / debitoMesMinutos /
+          saldoBancoMesMinutos) + saldoTotalMinutos do extrato oficial do Banco de
+          Horas (carregarDadosRelatorioBancoHoras) para o Grupo 2. Nenhuma fórmula nova. */}
       {resumo && !modoImpressaoLote && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-3">
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase block">
-              Dias Trabalhados
-            </span>
-            <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
-              {resumo.totalDiasTrabalhados}
-              <span className="text-xs text-slate-400 font-normal ml-1">
-                /{resumo.totalDiasNoMes}
-              </span>
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase block">
-              Previsão Mensal Completa
-            </span>
-            <p
-              className="text-xl font-bold font-mono text-slate-800 mt-0.5"
-              title="Carga prevista do mês inteiro (planejamento)"
+        <div className="space-y-3">
+          {/* GRUPO 1 — CONTROLE DE JORNADA */}
+          <section
+            aria-labelledby="titulo-controle-jornada"
+            className="rounded-xl border border-[#E2E8F0] bg-white shadow-xs overflow-hidden"
+          >
+            <h3
+              id="titulo-controle-jornada"
+              className="text-[11px] font-bold uppercase tracking-wide text-slate-600 px-3 py-2 border-b border-[#E2E8F0] bg-slate-50/80 flex items-center gap-2"
             >
-              {formatarCargaCurta(totaisRodape.previstoMensalMinutos)}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase block">
-              Previstas no Período Apurado
-            </span>
-            <p
-              className="text-xl font-bold font-mono text-slate-800 mt-0.5"
-              title="Carga prevista dos dias efetivamente apurados (dias futuros e jornada em andamento não contabilizam)"
-            >
-              {formatarCargaCurta(totaisRodape.previstoMinutos)}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase block">
-              Horas Realizadas
-            </span>
-            <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
-              {formatarCargaCurta(totaisRodape.realizadoMinutos)}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-amber-700 uppercase block">
-              Crédito Banco Horas
-            </span>
-            <p
-              className="text-xl font-bold font-mono text-amber-700 mt-0.5"
-              title="Crédito do período apurado: só existe quando a diferença bruta é positiva (mesmo critério do PDF)"
-            >
-              {totaisRodape.creditoMesMinutos > 0
-                ? `+${formatarCargaCurta(totaisRodape.creditoMesMinutos)}`
-                : '—'}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-slate-700 uppercase block">
-              Diferença Bruta
-            </span>
-            <p
-              className={`text-xl font-bold font-mono mt-0.5 ${
-                totaisRodape.saldoLiquidoMinutos >= 0 ? 'text-emerald-700' : 'text-red-600'
-              }`}
-              title="Realizado − Previsto no período apurado (não representa o saldo oficial do Banco de Horas)"
-            >
-              {totaisRodape.saldoLiquidoMinutos > 0 ? '+' : ''}
-              {formatarCargaCurta(totaisRodape.saldoLiquidoMinutos)}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E2E8F0] p-3 shadow-xs">
-            <span className="text-[11px] font-semibold text-slate-500 uppercase block">
-              Ocorrências
-            </span>
-            <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
-              {resumo.totalOcorrencias}
-              {resumo.totalAtrasos > 0 && (
-                <span className="text-[11px] text-red-600 font-semibold ml-1">
-                  ({resumo.totalAtrasos} atr.)
+              <CalendarDays className="w-3.5 h-3.5 text-[#F59E0B]" aria-hidden="true" />
+              Controle de Jornada
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 p-3">
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Dias Trabalhados
                 </span>
-              )}
-            </p>
-          </div>
+                <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
+                  {resumo.totalDiasTrabalhados}
+                  <span className="text-xs text-slate-400 font-normal ml-1">
+                    /{resumo.totalDiasNoMes}
+                  </span>
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Previsão Mensal Completa
+                </span>
+                <p
+                  className="text-xl font-bold font-mono text-slate-800 mt-0.5"
+                  title="Carga prevista do mês inteiro (planejamento)"
+                >
+                  {formatarCargaCurta(totaisRodape.previstoMensalMinutos)}
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Previstas no Período Apurado
+                </span>
+                <p
+                  className="text-xl font-bold font-mono text-slate-800 mt-0.5"
+                  title="Carga prevista dos dias efetivamente apurados (dias futuros e jornada em andamento não contabilizam)"
+                >
+                  {formatarCargaCurta(totaisRodape.previstoMinutos)}
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Horas Realizadas
+                </span>
+                <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
+                  {formatarCargaCurta(totaisRodape.realizadoMinutos)}
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-semibold text-slate-700 uppercase block">
+                  Diferença Bruta
+                </span>
+                <p
+                  className={`text-xl font-bold font-mono mt-0.5 ${classeCorPorSinal(totaisRodape.saldoLiquidoMinutos)}`}
+                  title="Realizado − Previsto no período apurado (não representa o saldo oficial do Banco de Horas)"
+                >
+                  {formatarValorComSinal(totaisRodape.saldoLiquidoMinutos)}
+                </p>
+              </div>
+
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Ocorrências
+                </span>
+                <p className="text-xl font-bold font-mono text-slate-900 mt-0.5">
+                  {resumo.totalOcorrencias}
+                  {resumo.totalAtrasos > 0 && (
+                    <span className="text-[11px] text-red-600 font-semibold ml-1">
+                      ({resumo.totalAtrasos} atr.)
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* GRUPO 2 — BANCO DE HORAS */}
+          <section
+            aria-labelledby="titulo-banco-horas"
+            className="rounded-xl border border-[#E2E8F0] bg-white shadow-xs overflow-hidden"
+          >
+            <h3
+              id="titulo-banco-horas"
+              className="text-[11px] font-bold uppercase tracking-wide text-slate-600 px-3 py-2 border-b border-[#E2E8F0] bg-slate-50/80 flex items-center gap-2"
+            >
+              <Clock className="w-3.5 h-3.5 text-[#F59E0B]" aria-hidden="true" />
+              Banco de Horas
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 p-3">
+              {/* Créditos do mês — movimentos automáticos de jornada (magnitudes ≥ 0). */}
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Créditos do Mês
+                </span>
+                <p
+                  className={`text-xl font-bold font-mono mt-0.5 ${classeCorPorSinal(totaisRodape.creditoMesMinutos)}`}
+                  title="Movimentos automáticos de jornada do período apurado (sem pagamentos, compensações, ajustes ou estornos)"
+                >
+                  {formatarValorComSinal(totaisRodape.creditoMesMinutos)}
+                </p>
+              </div>
+
+              {/* Débitos do mês — movimentos automáticos de jornada (magnitudes ≥ 0, exibidos com −). */}
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Débitos do Mês
+                </span>
+                <p
+                  className={`text-xl font-bold font-mono mt-0.5 ${classeCorPorSinal(-totaisRodape.debitoMesMinutos)}`}
+                  title="Movimentos automáticos de jornada do período apurado (sem pagamentos, compensações, ajustes ou estornos)"
+                >
+                  {formatarValorComSinal(-totaisRodape.debitoMesMinutos)}
+                </p>
+              </div>
+
+              {/* Saldo da jornada no mês — exclusivamente os movimentos automáticos de jornada (crédito − débito). */}
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Saldo da Jornada no Mês
+                </span>
+                <p
+                  className={`text-xl font-bold font-mono mt-0.5 ${classeCorPorSinal(totaisRodape.saldoBancoMesMinutos)}`}
+                  title="Créditos − Débitos do mês: apenas movimentos automáticos de jornada (NÃO é o saldo oficial/acumulado do Banco de Horas)"
+                >
+                  {formatarValorComSinal(totaisRodape.saldoBancoMesMinutos)}
+                </p>
+              </div>
+
+              {/* Saldo acumulado — MESMA FONTE do extrato oficial do Banco de Horas
+                  (FuncionarioBancoHorasResumo.saldoTotalMinutos), incluindo pagamentos,
+                  compensações, ajustes e estornos. Sem cálculo próprio. */}
+              <div>
+                <span className="text-[11px] font-semibold text-slate-500 uppercase block">
+                  Saldo Acumulado (até {MESES[mes - 1]}/{ano})
+                </span>
+                <p
+                  className={`text-xl font-bold font-mono mt-0.5 ${
+                    saldoAcumuladoBh.estado === 'ok' && saldoAcumuladoBh.minutos !== null
+                      ? classeCorPorSinal(saldoAcumuladoBh.minutos)
+                      : 'text-slate-500'
+                  }`}
+                  title="Saldo oficial do extrato do Banco de Horas até a competência selecionada (inclui pagamentos, compensações, ajustes e estornos)"
+                >
+                  {saldoAcumuladoBh.estado === 'carregando'
+                    ? '...'
+                    : saldoAcumuladoBh.estado === 'ok' && saldoAcumuladoBh.minutos !== null
+                      ? formatarValorComSinal(saldoAcumuladoBh.minutos)
+                      : '—'}
+                </p>
+              </div>
+            </div>
+          </section>
         </div>
       )}
 

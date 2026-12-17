@@ -213,15 +213,29 @@ export async function gravarApuracao(
   }
 
   for (const item of itens) {
-    const res: any = await pb.send('/backend/v1/rh/banco-horas/apurar-competencia', {
-      method: 'POST',
-      body: {
-        funcionario: item.funcionarioId,
-        ano,
-        mes,
-        dias: item.diasParaGravar,
-      },
-    })
+    let res: any
+    try {
+      res = await pb.send('/backend/v1/rh/banco-horas/apurar-competencia', {
+        method: 'POST',
+        body: {
+          funcionario: item.funcionarioId,
+          ano,
+          mes,
+          dias: item.diasParaGravar,
+        },
+      })
+    } catch (err: unknown) {
+      // HOTFIX 08 — propaga a mensagem do backend (ex.: competência fechada,
+      // dia futuro, dia anterior ao início oficial) até a interface.
+      const resp = (err as { response?: { error?: string } })?.response
+      const msg =
+        resp?.error ||
+        (err instanceof Error && err.message
+          ? err.message
+          : 'Falha na gravação da apuração no servidor.')
+      console.error(`Erro ao gravar apuração no backend (${item.nome}):`, msg)
+      throw new Error(msg)
+    }
     total.criados += Number(res?.criados || 0)
     total.atualizados += Number(res?.atualizados || 0)
     total.zerados += Number(res?.zerados || 0)

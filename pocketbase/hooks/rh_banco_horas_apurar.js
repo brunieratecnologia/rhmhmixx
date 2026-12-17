@@ -133,6 +133,30 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-dia', (e) => {
 // O servidor não recalcula o espelho (motor vive no frontend); em compensação,
 // valida a consistência mínima de cada dia recebido (data dentro da competência,
 // minutos inteiros 0..1440, sem dias duplicados) e o funcionário informado.
+// HOTFIX 08 — ELEGIBILIDADE VALIDADA NO BACKEND (não confia no frontend):
+//   - dia FUTURO no fuso de São Paulo é recusado (dias futuros não geram crédito/débito);
+//   - dia ANTERIOR ao início oficial do Banco de Horas (empresa.data_inicio_banco_horas,
+//     fallback 01/10/2026) é recusado (sem faltas fictícias antes do controle).
+const DATA_INICIO_BH_PADRAO = '2026-10-01'
+
+function hojeSPISO() {
+  // Brasil não adota horário de verão desde 2019: offset fixo UTC-3
+  return new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
+}
+
+function dataInicioBancoHorasServidor() {
+  try {
+    const empresas = $app.findRecordsByFilter('empresa', 'id != ""', '-created', 1, 0)
+    if (empresas.length > 0) {
+      const v = empresas[0].getString('data_inicio_banco_horas')
+      if (/^\d{4}-\d{2}-\d{2}/.test(v)) return v.slice(0, 10)
+    }
+  } catch (_) {
+    // sem registro de empresa: usa o padrão oficial
+  }
+  return DATA_INICIO_BH_PADRAO
+}
+
 routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
   const adminOrRh = e.auth
   if (!adminOrRh) {
@@ -236,6 +260,32 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
   const colBanco = $app.findCollectionByNameOrId('banco_horas')
   const agoraISO = new Date().toISOString().replace('T', ' ').slice(0, 19)
   const respNome = adminOrRh.getString('name') || adminOrRh.id
+
+  // HOTFIX 08 — elegibilidade no backend: dias futuros e anteriores ao início
+  // oficial do Banco de Horas são recusados antes de qualquer gravação.
+  const hojeSP = hojeSPISO()
+  const inicioBH = dataInicioBancoHorasServidor()
+  for (let i = 0; i < dias.length; i++) {
+    const dataRef = String((dias[i] || {}).data_referencia || '')
+    if (dataRef > hojeSP) {
+      return e.json(400, {
+        error:
+          'Dia ' +
+          dataRef +
+          ' é FUTURO e não pode ser apurado (dias futuros não geram crédito nem débito).',
+      })
+    }
+    if (dataRef < inicioBH) {
+      return e.json(400, {
+        error:
+          'Dia ' +
+          dataRef +
+          ' é anterior ao início oficial do Banco de Horas (' +
+          inicioBH +
+          ') e não pode ser apurado.',
+      })
+    }
+  }
 
   let criados = 0
   let atualizados = 0

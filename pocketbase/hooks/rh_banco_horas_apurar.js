@@ -140,8 +140,19 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-dia', (e) => {
 //     fallback 01/10/2026) é recusado (sem lançamentos fictícios antes do controle);
 //   - JORNADA EM ANDAMENTO no dia corrente (antes do horário previsto de saída) é
 //     recusada: o dia de hoje só pode ser apurado quando já encerrado;
-//   - dia de hoje com marcações incompletas (sem "saida" entre os registros do dia,
-//     via tratamentos_ponto + registros_horario) é recusado — pendência de conferência.
+//   - dia com marcações INCOMPLETAS (menos de 2 efetivadas, ou última não estritamente
+//     após a primeira, via tratamentos_ponto + registros_horario) é recusado com 409.
+// HOTFIX 08C — FALTA REAL É APURÁVEL (não é confundida com marcação incompleta):
+//   o guard passa a CONSULTAR as ausências (coleção ausencias: data_inicio/data_fim,
+//   categoria falta/atestado/abono... situacao informada/justificada/abonada) e as
+//   férias do dia ANTES de bloquear:
+//   - dia com AUSÊNCIA ou FÉRIAS registrada no servidor: o tratamento é respeitado —
+//     os valores enviados (já zerados pelo motor com atestado/abono) são validados;
+//     ausência NÃO abonada segue o débito que o motor oficialmente apurou;
+//   - dia de trabalho elegível (dentro do início oficial e do individual, dia passado
+//     já totalmente encerrado), SEM ausência e SEM marcações = FALTA REAL: o débito
+//     integral enviado é gravado (não retorna mais 409);
+//   - dia com marcações incompletas: MANTÉM o bloqueio 409, como na v0.0.87.
 // Tudo inline no callback: a JSVM do PocketBase não expõe declarações de topo
 // dentro dos callbacks (execução em pool de VM separada).
 routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
@@ -392,7 +403,10 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
 
   // Marcações do dia: originais (registros_horario, data_utc) efetivadas pelos
   // tratamentos (tratamentos_ponto: anulação/correção), replicado do frontend.
-  const temSaidaNoDia = (dataRef) => {
+  // HOTFIX 08C — retorna { total, valida }: total > 0 distingue a FALTA REAL
+  // (zero marcações) da marcação incompleta, e valida = jornada de 2 batidas
+  // fechada (última estritamente após a primeira).
+  const temMarcacoesNoDia = (dataRef) => {
     let registros = []
     try {
       registros = $app.findRecordsByFilter(
@@ -428,24 +442,78 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
       // sem tratamentos: usa só os registros originais
     }
 
-    // Conta marcações efetivas do dia (entrada/intervalo/saída) e exige ao menos
-    // uma "saída" após a entrada: sem saída = marcações incompletas pendentes.
+    // Conta marcações efetivas do dia (entrada/intervalo/saída), com anulações
+    // de tratamentos_ponto descontadas, replicando o motor do frontend.
     const marcas = []
     for (let r = 0; r < registros.length; r++) {
       if (anulados[registros[r].id]) continue
       const hora = String(registros[r].getString('hora_utc') || '')
       if (/^\d{1,2}:\d{2}/.test(hora)) marcas.push(hora)
     }
-    if (marcas.length === 0) return false // dia com jornada e sem marcações: pendente
+    if (marcas.length < 2) return { total: marcas.length, valida: false }
     marcas.sort()
     const ultima = marcas[marcas.length - 1]
     const mUlt = /^(\d{1,2}):(\d{2})/.exec(ultima)
     const mPri = /^(\d{1,2}):(\d{2})/.exec(marcas[0])
-    if (!mUlt || !mPri) return false
+    if (!mUlt || !mPri) return { total: marcas.length, valida: false }
     const minUlt = parseInt(mUlt[1], 10) * 60 + parseInt(mUlt[2], 10)
     const minPri = parseInt(mPri[1], 10) * 60 + parseInt(mPri[2], 10)
     // Exige ao menos 2 marcações (entrada + saída) e saída estritamente após a entrada.
-    return marcas.length >= 2 && minUlt > minPri
+    return { total: marcas.length, valida: minUlt > minPri }
+  }
+
+  // HOTFIX 08C — consulta as ausências do funcionário que COBRAM a data
+  // (data_inicio <= dia <= data_fim, sem data_fim = ausência de dia único),
+  // replicando dataCobertaPorAusencia do frontend. Retorna descrição do
+  // tratamento registrado (situacao/categoria) para auditoria na mensagem.
+  const ausenciaQueCobreODia = (dataRef) => {
+    try {
+      const ausencias = $app.findRecordsByFilter(
+        'ausencias',
+        "funcionario = '" +
+          funcionarioId +
+          "' && data_inicio <= '" +
+          dataRef +
+          " 23:59:59.000Z' && (data_fim = '' || data_fim = null || data_fim >= '" +
+          dataRef +
+          " 00:00:00.000Z')",
+        '-created',
+        10,
+        0,
+      )
+      if (ausencias.length === 0) return null
+      const a = ausencias[0]
+      const situacao = a.getString('situacao') || ''
+      const categoria = a.getString('categoria') || ''
+      return { situacao: situacao, categoria: categoria }
+    } catch (_) {
+      // Coleção/consulta indisponível: NÃO trata como ausência (comportamento
+      // conservador — o motor do frontend é quem define o débito enviado).
+      return null
+    }
+  }
+
+  // HOTFIX 08C — férias (não canceladas) também cobrem o dia: nenhum débito
+  // indevido durante o gozo, réplica de dataCobertaPorFerias do frontend.
+  const feriasQueCobremODia = (dataRef) => {
+    try {
+      const ferias = $app.findRecordsByFilter(
+        'ferias',
+        "funcionario = '" +
+          funcionarioId +
+          "' && status != 'cancelada' && data_inicio <= '" +
+          dataRef +
+          " 23:59:59.000Z' && data_fim >= '" +
+          dataRef +
+          " 00:00:00.000Z'",
+        '-created',
+        5,
+        0,
+      )
+      return ferias.length > 0
+    } catch (_) {
+      return false
+    }
   }
 
   for (let i = 0; i < dias.length; i++) {
@@ -467,9 +535,20 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
             'A gravação definitiva do banco de horas aguarda o encerramento da jornada.',
         })
       }
-      // b) dia corrente (ou qualquer dia elegível) sem "saida" efetiva entre as
-      //    marcações: marcações incompletas pendentes de conferência — recusa.
-      if (!temSaidaNoDia(dataRef)) {
+      // b) HOTFIX 08C — ausência/atestado/abono ou férias registrados no servidor:
+      //    o TRATAMENTO registrado é respeitado. O motor do frontend (construirEspelhoMensal
+      //    com ausenciasMes/feriasMes) já zera o débito com atestado/abono/férias e mantém
+      //    o débito da falta não abonada; aqui validamos apenas que a ausência existe.
+      //    Nenhum bloqueio: valores zerados gravam zero (no-op) e o débito da falta
+      //    não abonada segue normal.
+      const ausencia = ausenciaQueCobreODia(dataRef)
+      if (ausencia || feriasQueCobremODia(dataRef)) {
+        continue // tratado pela ausência/férias — valores enviados são válidos
+      }
+      // c) marcações do dia: 0 = FALTA REAL (débito integral permitido); >0 sem
+      //    jornada de 2 batidas fechada = MARCAÇÃO INCOMPLETA (mantém bloqueio 409).
+      const marcs = temMarcacoesNoDia(dataRef)
+      if (marcs.total > 0 && !marcs.valida) {
         return e.json(409, {
           error:
             'Dia ' +
@@ -478,6 +557,8 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
             'Resolva a pendência no espelho de ponto antes de gravar a apuração.',
         })
       }
+      // Falta real: dia elegível, jornada já encerrada, sem ausência e sem
+      // nenhuma marcação — o débito integral enviado é gravado.
     }
   }
 

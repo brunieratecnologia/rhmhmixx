@@ -304,7 +304,6 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
   // (histórico_jornadas -> jornadas.grade_semanal), replicado do motor do frontend.
   const jornadaDoDiaNoServidor = (dataRef) => {
     const siglas = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab']
-    const diasSemana = { seg: 1, ter: 2, qua: 3, qui: 4, sex: 5, sab: 6, dom: 0 }
     const dataDia = new Date(dataRef + 'T12:00:00.000Z')
     const dow = dataDia.getUTCDay()
     const siglaHoje = siglas[dow]
@@ -427,13 +426,6 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
       }
     } catch (_) {
       // sem tratamentos: usa só os registros originais
-    }
-
-    let temSaida = false
-    for (let r = 0; r < registros.length; r++) {
-      if (anulados[registros[r].id]) continue
-      const hora = String(registros[r].getString('hora_utc') || '')
-      if (hora) temSaida = false // placeholder — decisão real abaixo por lista completa
     }
 
     // Conta marcações efetivas do dia (entrada/intervalo/saída) e exige ao menos

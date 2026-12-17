@@ -6,6 +6,9 @@
 //  - Lançamento existente com o MESMO valor -> é mantido (nenhum novo registro);
 //  - Lançamento existente com valor DIFERENTE -> é atualizado, com nota de auditoria
 //    no motivo (valor anterior, data da reconciliação e responsável).
+//
+// ATENÇÃO À JSVM DO POCKETBASE: todas as funções/constantes vivem DENTRO dos callbacks
+// (declarações de topo não são visíveis dentro dos callbacks em outra pool de VM).
 
 routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-dia', (e) => {
   const adminOrRh = e.auth
@@ -117,7 +120,7 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-dia', (e) => {
   })
 })
 
-// HOTFIX 07A — APURAÇÃO PERSISTIDA POR COMPETÊNCIA.
+// HOTFIX 07A — APURAÇÃO PERSISTIDA POR COMPETÊNCIA (revisada pela HOTFIX 08A.1).
 // Contrato usado por gravarApuracao (src/services/apuracaoBancoHorasService.ts):
 //   POST /backend/v1/rh/banco-horas/apurar-competencia
 //   body: { funcionario, ano, mes, dias: [{ data_referencia, minutos_credito, minutos_debito }] }
@@ -129,34 +132,18 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-dia', (e) => {
 //   - pagamentos, compensações, ajustes manuais e estornos NUNCA são tocados
 //     (o filtro restringe a tipo credito/debito com motivo 'Apuração automática');
 //   - competência fechada (fechamentos_folha.status = 'fechado') é recusada antes
-//     de qualquer gravação.
-// O servidor não recalcula o espelho (motor vive no frontend); em compensação,
-// valida a consistência mínima de cada dia recebido (data dentro da competência,
-// minutos inteiros 0..1440, sem dias duplicados) e o funcionário informado.
-// HOTFIX 08 — ELEGIBILIDADE VALIDADA NO BACKEND (não confia no frontend):
+//     de qualquer gravação;
+//   - gravação só em transação ($app.runInTransaction), com auditoria no motivo.
+// HOTFIX 08/08A.1 — ELEGIBILIDADE E PROTEÇÕES VALIDADAS NO BACKEND (não confia no frontend):
 //   - dia FUTURO no fuso de São Paulo é recusado (dias futuros não geram crédito/débito);
 //   - dia ANTERIOR ao início oficial do Banco de Horas (empresa.data_inicio_banco_horas,
-//     fallback 01/10/2026) é recusado (sem faltas fictícias antes do controle).
-const DATA_INICIO_BH_PADRAO = '2026-10-01'
-
-function hojeSPISO() {
-  // Brasil não adota horário de verão desde 2019: offset fixo UTC-3
-  return new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
-}
-
-function dataInicioBancoHorasServidor() {
-  try {
-    const empresas = $app.findRecordsByFilter('empresa', 'id != ""', '-created', 1, 0)
-    if (empresas.length > 0) {
-      const v = empresas[0].getString('data_inicio_banco_horas')
-      if (/^\d{4}-\d{2}-\d{2}/.test(v)) return v.slice(0, 10)
-    }
-  } catch (_) {
-    // sem registro de empresa: usa o padrão oficial
-  }
-  return DATA_INICIO_BH_PADRAO
-}
-
+//     fallback 01/10/2026) é recusado (sem lançamentos fictícios antes do controle);
+//   - JORNADA EM ANDAMENTO no dia corrente (antes do horário previsto de saída) é
+//     recusada: o dia de hoje só pode ser apurado quando já encerrado;
+//   - dia de hoje com marcações incompletas (sem "saida" entre os registros do dia,
+//     via tratamentos_ponto + registros_horario) é recusado — pendência de conferência.
+// Tudo inline no callback: a JSVM do PocketBase não expõe declarações de topo
+// dentro dos callbacks (execução em pool de VM separada).
 routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
   const adminOrRh = e.auth
   if (!adminOrRh) {
@@ -261,10 +248,34 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
   const agoraISO = new Date().toISOString().replace('T', ' ').slice(0, 19)
   const respNome = adminOrRh.getString('name') || adminOrRh.id
 
+  // ---- HOTFIX 08A.1: auxiliares de elegibilidade — inline no callback (JSVM) ----
+
+  // Hoje no fuso de São Paulo (Brasil sem horário de verão desde 2019: UTC-3).
+  const hojeSPISO = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10)
+  const hojeSP = hojeSPISO()
+
+  // Hora corrente em SP (minutos desde meia-noite), para detectar jornada em andamento.
+  const agoraSPMinutos = (() => {
+    const iso = new Date(Date.now() - 3 * 3600 * 1000).toISOString()
+    const hh = parseInt(iso.slice(11, 13), 10)
+    const mm = parseInt(iso.slice(14, 16), 10)
+    return hh * 60 + mm
+  })()
+
+  // Início oficial do Banco de Horas: campo da empresa com fallback 01/10/2026.
+  let inicioBH = '2026-10-01'
+  try {
+    const empresas = $app.findRecordsByFilter('empresa', 'id != ""', '-created', 1, 0)
+    if (empresas.length > 0) {
+      const v = empresas[0].getString('data_inicio_banco_horas')
+      if (/^\d{4}-\d{2}-\d{2}/.test(v)) inicioBH = v.slice(0, 10)
+    }
+  } catch (_) {
+    // sem registro de empresa: usa o padrão oficial
+  }
+
   // HOTFIX 08 — elegibilidade no backend: dias futuros e anteriores ao início
   // oficial do Banco de Horas são recusados antes de qualquer gravação.
-  const hojeSP = hojeSPISO()
-  const inicioBH = dataInicioBancoHorasServidor()
   for (let i = 0; i < dias.length; i++) {
     const dataRef = String((dias[i] || {}).data_referencia || '')
     if (dataRef > hojeSP) {
@@ -284,6 +295,197 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
           inicioBH +
           ') e não pode ser apurado.',
       })
+    }
+  }
+
+  // HOTFIX 08A.1 — proteções do dia CORRENTE (jornada em andamento e marcações
+  // incompletas pendentes de conferência). Dias passados já têm jornada encerrada.
+  // Jornada do dia: horário previsto de saída a partir da grade semanal vigente
+  // (histórico_jornadas -> jornadas.grade_semanal), replicado do motor do frontend.
+  const jornadaDoDiaNoServidor = (dataRef) => {
+    const siglas = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab']
+    const diasSemana = { seg: 1, ter: 2, qua: 3, qui: 4, sex: 5, sab: 6, dom: 0 }
+    const dataDia = new Date(dataRef + 'T12:00:00.000Z')
+    const dow = dataDia.getUTCDay()
+    const siglaHoje = siglas[dow]
+
+    let jornadaId = ''
+    try {
+      const vinculos = $app.findRecordsByFilter(
+        'historico_jornadas',
+        "funcionario = '" +
+          funcionarioId +
+          "' && data_inicio <= '" +
+          dataRef +
+          " 00:00:00.000Z' && (data_fim = '' || data_fim = null || data_fim > '" +
+          dataRef +
+          " 23:59:59.000Z')",
+        '-data_inicio',
+        1,
+        0,
+      )
+      if (vinculos.length > 0) jornadaId = vinculos[0].getString('jornada') || ''
+    } catch (_) {
+      jornadaId = ''
+    }
+    if (!jornadaId) {
+      try {
+        const f = $app.findRecordById('funcionarios', funcionarioId)
+        jornadaId = f.getString('jornada_atual') || ''
+      } catch (_) {
+        jornadaId = ''
+      }
+    }
+    if (!jornadaId) return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: false }
+
+    let jornada
+    try {
+      jornada = $app.findRecordById('jornadas', jornadaId)
+    } catch (_) {
+      return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: false }
+    }
+
+    const gradeTxt = jornada.getString('grade_semanal') || '[]'
+    let grade = []
+    try {
+      grade = JSON.parse(gradeTxt)
+      if (!Array.isArray(grade)) grade = []
+    } catch (_) {
+      grade = []
+    }
+
+    let diaGrade = null
+    for (let g = 0; g < grade.length; g++) {
+      const item = grade[g]
+      if (item && (item.dia === siglaHoje || item.dia_semana === siglaHoje)) {
+        diaGrade = item
+        break
+      }
+    }
+    if (!diaGrade) return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: true }
+
+    const diaTrabalho = diaGrade.trabalha !== false && diaGrade.folga !== true
+    if (!diaTrabalho) return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: true }
+
+    const horaSaida = String(diaGrade.saida || diaGrade.hora_saida || '')
+    const mSaida = /^(\d{1,2}):(\d{2})/.exec(horaSaida)
+    let saidaPrevistaMin = 0
+    if (mSaida) {
+      saidaPrevistaMin = parseInt(mSaida[1], 10) * 60 + parseInt(mSaida[2], 10)
+    } else {
+      const duracao = Number(diaGrade.duracao_minutos || diaGrade.duracao_jornada_min || 0)
+      const horaEntrada = String(diaGrade.entrada || diaGrade.hora_entrada || '')
+      const mEntrada = /^(\d{1,2}):(\d{2})/.exec(horaEntrada)
+      if (mEntrada && duracao > 0) {
+        saidaPrevistaMin = parseInt(mEntrada[1], 10) * 60 + parseInt(mEntrada[2], 10) + duracao
+      }
+    }
+    return { diaElegivel: true, saidaPrevistaMin: saidaPrevistaMin, encontrada: true }
+  }
+
+  // Dia corrente só é apurável quando a jornada prevista já encerrou
+  // (réplica da guarda temporal do motor: jornadaDoDiaConcluida).
+  const jornadaDiaHojeConcluida = (dataRef, saidaPrevistaMin) => {
+    if (dataRef < hojeSP) return true
+    if (dataRef > hojeSP) return false
+    return agoraSPMinutos >= saidaPrevistaMin
+  }
+
+  // Marcações do dia: originais (registros_horario, data_utc) efetivadas pelos
+  // tratamentos (tratamentos_ponto: anulação/correção), replicado do frontend.
+  const temSaidaNoDia = (dataRef) => {
+    let registros = []
+    try {
+      registros = $app.findRecordsByFilter(
+        'registros_horario',
+        "funcionario = '" + funcionarioId + "' && data_utc ~ '" + dataRef + "'",
+        'timestamp_utc',
+        100,
+        0,
+      )
+    } catch (_) {
+      registros = []
+    }
+
+    // Índice de anulações por registro (tratamentos tipo 'anulacao')
+    const anulados = {}
+    try {
+      const tratamentos = $app.findRecordsByFilter(
+        'tratamentos_ponto',
+        "funcionario = '" +
+          funcionarioId +
+          "' && data_registro = '" +
+          dataRef +
+          "' && tipo = 'anulacao'",
+        '-created',
+        100,
+        0,
+      )
+      for (let t = 0; t < tratamentos.length; t++) {
+        const regId = tratamentos[t].getString('registro') || ''
+        if (regId) anulados[regId] = true
+      }
+    } catch (_) {
+      // sem tratamentos: usa só os registros originais
+    }
+
+    let temSaida = false
+    for (let r = 0; r < registros.length; r++) {
+      if (anulados[registros[r].id]) continue
+      const hora = String(registros[r].getString('hora_utc') || '')
+      if (hora) temSaida = false // placeholder — decisão real abaixo por lista completa
+    }
+
+    // Conta marcações efetivas do dia (entrada/intervalo/saída) e exige ao menos
+    // uma "saída" após a entrada: sem saída = marcações incompletas pendentes.
+    const marcas = []
+    for (let r = 0; r < registros.length; r++) {
+      if (anulados[registros[r].id]) continue
+      const hora = String(registros[r].getString('hora_utc') || '')
+      if (/^\d{1,2}:\d{2}/.test(hora)) marcas.push(hora)
+    }
+    if (marcas.length === 0) return false // dia com jornada e sem marcações: pendente
+    marcas.sort()
+    const ultima = marcas[marcas.length - 1]
+    const mUlt = /^(\d{1,2}):(\d{2})/.exec(ultima)
+    const mPri = /^(\d{1,2}):(\d{2})/.exec(marcas[0])
+    if (!mUlt || !mPri) return false
+    const minUlt = parseInt(mUlt[1], 10) * 60 + parseInt(mUlt[2], 10)
+    const minPri = parseInt(mPri[1], 10) * 60 + parseInt(mPri[2], 10)
+    // Exige ao menos 2 marcações (entrada + saída) e saída estritamente após a entrada.
+    return marcas.length >= 2 && minUlt > minPri
+  }
+
+  for (let i = 0; i < dias.length; i++) {
+    const itemDia = dias[i] || {}
+    const dataRef = String(itemDia.data_referencia || '')
+    const temMovimento =
+      Number(itemDia.minutos_credito || 0) > 0 || Number(itemDia.minutos_debito || 0) > 0
+    if (!temMovimento) continue // dia sem saldo: nada a proteger na gravação
+
+    // a) dia corrente com jornada ainda em andamento: recusa gravação definitiva
+    const infoJornada = jornadaDoDiaNoServidor(dataRef)
+    if (infoJornada.encontrada && infoJornada.diaElegivel) {
+      if (!jornadaDiaHojeConcluida(dataRef, infoJornada.saidaPrevistaMin)) {
+        return e.json(409, {
+          error:
+            'Dia ' +
+            dataRef +
+            ' tem jornada EM ANDAMENTO (saída prevista ainda não alcançada). ' +
+            'A gravação definitiva do banco de horas aguarda o encerramento da jornada.',
+        })
+      }
+      // b) dia corrente (ou qualquer dia elegível) sem "saida" efetiva entre as
+      //    marcações: marcações incompletas pendentes de conferência — recusa.
+      if (!temSaidaNoDia(dataRef)) {
+        return e.json(409, {
+          error:
+            'Dia ' +
+            dataRef +
+            ' possui marcações INCOMPLETAS (sem saída registrada), pendentes de conferência. ' +
+            'Resolva a pendência no espelho de ponto antes de gravar a apuração.',
+        })
+      }
     }
   }
 

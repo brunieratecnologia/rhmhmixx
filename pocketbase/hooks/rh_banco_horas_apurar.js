@@ -311,8 +311,20 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
 
   // HOTFIX 08A.1 — proteções do dia CORRENTE (jornada em andamento e marcações
   // incompletas pendentes de conferência). Dias passados já têm jornada encerrada.
-  // Jornada do dia: horário previsto de saída a partir da grade semanal vigente
-  // (histórico_jornadas -> jornadas.grade_semanal), replicado do motor do frontend.
+  // Jornada do dia: horário previsto de saída a partir da grade semanal VIGENTE
+  // na data apurada (histórico_jornadas por data -> jornadas.grade_semanal),
+  // replicado do motor do frontend (getHorarioDiaJornada).
+  // HOTFIX 09B — correções de vigência:
+  //   1. data_fim do vínculo é INCLUSIVO (réplica do motor, calculoHoras.ts
+  //      ~952: dataStr <= fim) — o dia de encerramento da vigência antiga
+  //      (ex.: 15/12/2026) ainda usa a jornada antiga;
+  //   2. grade_semanal é um OBJETO indexado por sigla ("dom".."sab"), como
+  //      gravado pelo JornadaModal, e não um array — o parse anterior nunca
+  //      encontrava o dia e desativava os guards de jornada em andamento e
+  //      marcação incompleta;
+  //   3. dia da grade sem saida prevista parseável: saidaPrevistaMin = 0 é
+  //      tratado como JORNADA CONCLUÍDA nas horas >= 24 (inócuo) — a proteção
+  //      cai para o guard de marcações incompletas/falta real (contrato 08A.1).
   const jornadaDoDiaNoServidor = (dataRef) => {
     const siglas = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab']
     const dataDia = new Date(dataRef + 'T12:00:00.000Z')
@@ -327,9 +339,9 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
           funcionarioId +
           "' && data_inicio <= '" +
           dataRef +
-          " 00:00:00.000Z' && (data_fim = '' || data_fim = null || data_fim > '" +
+          " 00:00:00.000Z' && (data_fim = '' || data_fim = null || data_fim >= '" +
           dataRef +
-          " 23:59:59.000Z')",
+          " 00:00:00.000Z')",
         '-data_inicio',
         1,
         0,
@@ -355,36 +367,43 @@ routerAdd('POST', '/backend/v1/rh/banco-horas/apurar-competencia', (e) => {
       return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: false }
     }
 
-    const gradeTxt = jornada.getString('grade_semanal') || '[]'
-    let grade = []
+    // grade_semanal: objeto { "dom": {...}, "seg": {...}, ... } — formato real
+    // gravado pelo cadastro de jornadas (JornadaModal); aceita também um array
+    // legado com item.dia/dia_semana por retrocompatibilidade.
+    const gradeTxt = jornada.getString('grade_semanal') || '{}'
+    let grade = {}
     try {
-      grade = JSON.parse(gradeTxt)
-      if (!Array.isArray(grade)) grade = []
+      const parsed = JSON.parse(gradeTxt)
+      if (Array.isArray(parsed)) {
+        // formato legado: converte para objeto indexado pela sigla do item
+        for (let g = 0; g < parsed.length; g++) {
+          const item = parsed[g]
+          const siglaItem = item && (item.dia || item.dia_semana)
+          if (siglaItem) grade[siglaItem] = item
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        grade = parsed
+      }
     } catch (_) {
-      grade = []
+      grade = {}
     }
 
-    let diaGrade = null
-    for (let g = 0; g < grade.length; g++) {
-      const item = grade[g]
-      if (item && (item.dia === siglaHoje || item.dia_semana === siglaHoje)) {
-        diaGrade = item
-        break
-      }
-    }
+    const diaGrade = grade[siglaHoje] || null
     if (!diaGrade) return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: true }
 
-    const diaTrabalho = diaGrade.trabalha !== false && diaGrade.folga !== true
+    const diaTrabalho = diaGrade.ativo === true || diaGrade.trabalha === true
     if (!diaTrabalho) return { diaElegivel: false, saidaPrevistaMin: 0, encontrada: true }
 
-    const horaSaida = String(diaGrade.saida || diaGrade.hora_saida || '')
+    const horaSaida = String(diaGrade.hora_saida || '')
     const mSaida = /^(\d{1,2}):(\d{2})/.exec(horaSaida)
     let saidaPrevistaMin = 0
     if (mSaida) {
       saidaPrevistaMin = parseInt(mSaida[1], 10) * 60 + parseInt(mSaida[2], 10)
     } else {
-      const duracao = Number(diaGrade.duracao_minutos || diaGrade.duracao_jornada_min || 0)
-      const horaEntrada = String(diaGrade.entrada || diaGrade.hora_entrada || '')
+      // Sem hora de saída parseável: replica getHorarioDiaJornada — duração
+      // gravada do dia (duracao_min) a partir da entrada, se houver.
+      const duracao = Number(diaGrade.duracao_min || 0)
+      const horaEntrada = String(diaGrade.hora_entrada || '')
       const mEntrada = /^(\d{1,2}):(\d{2})/.exec(horaEntrada)
       if (mEntrada && duracao > 0) {
         saidaPrevistaMin = parseInt(mEntrada[1], 10) * 60 + parseInt(mEntrada[2], 10) + duracao
